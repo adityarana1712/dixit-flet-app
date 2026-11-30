@@ -1,0 +1,23 @@
+[project]
+name = "dixit"
+version = "4"
+description = "Chat with Dixit - a grown-up best friend with CID flair and random ideas"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+  "flet",
+  "requests",
+]
+
+[tool.flet]
+org = "com.aditya"
+product = "Dixit"
+company = "Aditya"
+copyright = "Copyright (C) 2026"
+assets_dir = "assets"
+
+[tool.flet.app]
+path = "src"
+
+[tool.flet.android]
+icon = "src/assets/icon.png"

@@ -1,0 +1,21 @@
+# Virtual environment & cache
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Flet / Flutter build outputs
+build/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# Local chat history & OS files
+src/dixit_chat_history.json
+dixit_chat_history.json
+.DS_Store
+Thumbs.db
+
+.env
+.env.*
+!.env.example
