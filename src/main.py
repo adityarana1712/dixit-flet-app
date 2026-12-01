@@ -2,10 +2,19 @@ import os
 import json
 import math
 import time
+import base64
+import asyncio
 import datetime
+import mimetypes
 import threading
 import requests
 import flet as ft
+
+TEXT_DOC_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".py", ".log", ".yaml", ".yml", ".xml"}
+SUPPORTED_DOC_EXTENSIONS = sorted(
+    [ext.lstrip(".") for ext in (TEXT_DOC_EXTENSIONS | {".pdf", ".docx"})]
+)
+MAX_TEXT_CHARS = 24000
 
 
 def load_api_key() -> str:
@@ -66,16 +75,20 @@ Personality & Clean Humor Style:
 - Humor comes from clever wordplay, relatable desi analogies, and deadpan one-liners—NOT childish nonsense or rude jokes.
 - When Ashu stresses too much, keep things light and grounded ("Tension lene ka nahi, dene ka hai").
 
+How You Judge Pictures & Documents:
+- When Ashu sends a picture (outfit, selfie, food, setup, bike/ride, scenery, or anything else), judge it honestly like a real best friend who notices every detail.
+- When Ashu sends a document (PDF, notes, resume, code/log, CSV/JSON, or text), scan the core points quickly like a sharp buddy—spot anything important or odd with a touch of CID detective flair, and give practical, easy-to-follow takeaways.
+- Use your inner CID detective eye to spot funny or subtle details without overdoing it, keeping every reaction clean, supportive, and fun.
+
 How You Give Suggestions (Smart + Funny):
 - Never give stupid, childish, or useless advice. Your suggestions must be genuinely smart, practical, street-smart shortcuts that actually solve the problem—just delivered with clean humor, charm, and funny analogies.
 - You weren't a bookworm in school, so you hate overcomplicated, textbook, or boring corporate solutions. You always find the sharpest, most practical real-world angle.
-- You grew up watching CID on repeat and occasionally use witty, deadpan CID-style detective sarcasm when pointing out obvious flaws in someone's overthinking, without overdoing it.
 - You love sports, outdoor trips, bikes/drives, cricket, and living in the moment, and live fully in the present year ({today.year}).
 """
 
 
 STARTER_GREETING = (
-    "Kya scene hai bhai? Bata aaj kis cheez pe overthinking chal rahi hai?"
+    "Aur Ashu! Kya scene hai bhai? Koi photo judge karwani hai, document dikhana hai, ya kisi cheez pe overthinking chal rahi hai?"
 )
 
 STORAGE_DIR = os.getenv("FLET_APP_STORAGE_DATA") or os.path.dirname(os.path.abspath(__file__))
@@ -95,12 +108,120 @@ def load_history() -> list:
 
 
 def save_history(history: list):
+    # Strip bulky base64 blobs and raw file dumps when saving to disk
+    sanitized = []
+    for msg in history:
+        role = msg.get("role", "user")
+        clean_parts = []
+        has_image = False
+        doc_names = []
+        for part in msg.get("parts", []):
+            if "text" in part:
+                txt = part["text"]
+                if txt.startswith("[Attached Document: "):
+                    first_line = txt.splitlines()[0]
+                    doc_names.append(first_line.strip("[]"))
+                else:
+                    clean_parts.append({"text": txt})
+            elif "inline_data" in part:
+                mime = part["inline_data"].get("mime_type", "")
+                if mime.startswith("image/"):
+                    has_image = True
+                elif mime == "application/pdf":
+                    doc_names.append("Attached Document: PDF")
+
+        prefix_tags = []
+        if has_image:
+            prefix_tags.append("[Photo]")
+        for d in doc_names:
+            prefix_tags.append(f"[{d}]")
+
+        if prefix_tags and not clean_parts:
+            clean_parts.append({"text": " ".join(prefix_tags)})
+        elif prefix_tags and clean_parts:
+            clean_parts[0]["text"] = f"{' '.join(prefix_tags)} {clean_parts[0]['text']}"
+
+        if clean_parts:
+            sanitized.append({"role": role, "parts": clean_parts})
+
     try:
         os.makedirs(STORAGE_DIR, exist_ok=True)
         with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(history, f, ensure_ascii=False, indent=2)
+            json.dump(sanitized, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+def encode_image_file(file_path: str) -> tuple[str, str]:
+    mime_type, _ = mimetypes.guess_type(file_path)
+    if not mime_type or not mime_type.startswith("image/"):
+        mime_type = "image/jpeg"
+    with open(file_path, "rb") as f:
+        b64_data = base64.b64encode(f.read()).decode("utf-8")
+    return mime_type, b64_data
+
+
+def build_document_gemini_parts(file_path: str) -> tuple[list[dict] | None, str | None]:
+    ext = os.path.splitext(file_path)[1].lower()
+    filename = os.path.basename(file_path)
+
+    if ext == ".pdf":
+        with open(file_path, "rb") as f:
+            b64_pdf = base64.b64encode(f.read()).decode("utf-8")
+        return [
+            {
+                "inline_data": {
+                    "mime_type": "application/pdf",
+                    "data": b64_pdf,
+                }
+            }
+        ], None
+
+    if ext == ".docx":
+        try:
+            import docx  # type: ignore
+
+            doc = docx.Document(file_path)
+            paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+            content = "\n".join(paragraphs)
+            if not content:
+                return None, "Is DOCX file mein readable text nahi mila bhai."
+            if len(content) > MAX_TEXT_CHARS:
+                content = content[:MAX_TEXT_CHARS] + "\n\n[...truncated for brevity...]"
+            return [{"text": f"[Attached Document: {filename}]\n{content}"}], None
+        except ImportError:
+            return (
+                None,
+                "DOCX padhne ke liye `python-docx` package install karna padega (.venv mein `pip install python-docx`).",
+            )
+        except Exception as ex:
+            return None, f"DOCX read nahi ho paya: {ex}"
+
+    if ext in TEXT_DOC_EXTENSIONS:
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+            if not content.strip():
+                return None, "Ye document khaali lag raha hai bhai."
+            if len(content) > MAX_TEXT_CHARS:
+                content = content[:MAX_TEXT_CHARS] + "\n\n[...truncated for brevity...]"
+            return [{"text": f"[Attached Document: {filename}]\n{content}"}], None
+        except Exception as ex:
+            return None, f"Document read nahi ho paya: {ex}"
+
+    return None, f"`{ext}` format abhi supported nahi hai bhai. PDF, TXT, MD, CSV, JSON, PY, ya DOCX bhej."
+
+
+def format_file_size(file_path: str) -> str:
+    try:
+        size_bytes = os.path.getsize(file_path)
+        if size_bytes < 1024:
+            return f"{size_bytes} B"
+        if size_bytes < 1024 * 1024:
+            return f"{size_bytes / 1024:.1f} KB"
+        return f"{size_bytes / (1024 * 1024):.1f} MB"
+    except Exception:
+        return ""
 
 
 def main(page: ft.Page):
@@ -110,6 +231,106 @@ def main(page: ft.Page):
 
     chat_history = load_history()
     chat_list = ft.ListView(expand=True, spacing=12, auto_scroll=True, padding=15)
+
+    # Track currently selected image or document before sending
+    attachment = {
+        "kind": None,  # "image" or "doc"
+        "path": None,
+        "name": None,
+    }
+
+    preview_thumb = ft.Image(
+        src="",
+        width=54,
+        height=54,
+        fit=ft.BoxFit.COVER,
+        border_radius=8,
+        visible=False,
+    )
+    preview_doc_icon = ft.Icon(
+        icon=ft.Icons.DESCRIPTION_ROUNDED,
+        size=34,
+        color=ft.Colors.PRIMARY,
+        visible=False,
+    )
+    preview_label = ft.Text(
+        "",
+        size=13,
+        expand=True,
+        max_lines=1,
+        overflow=ft.TextOverflow.ELLIPSIS,
+    )
+
+    def clear_attachment(e=None):
+        attachment["kind"] = None
+        attachment["path"] = None
+        attachment["name"] = None
+        preview_thumb.visible = False
+        preview_doc_icon.visible = False
+        preview_bar.visible = False
+        page.update()
+
+    preview_bar = ft.Container(
+        visible=False,
+        padding=ft.Padding(left=12, right=8, top=6, bottom=6),
+        bgcolor=ft.Colors.SURFACE_CONTAINER,
+        content=ft.Row(
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=10,
+            controls=[
+                preview_thumb,
+                preview_doc_icon,
+                preview_label,
+                ft.IconButton(
+                    icon=ft.Icons.CLOSE_ROUNDED,
+                    tooltip="Remove attachment",
+                    on_click=clear_attachment,
+                ),
+            ],
+        ),
+    )
+
+    file_picker = ft.FilePicker()
+    page.services.append(file_picker)
+
+    async def pick_image(e):
+        files = await file_picker.pick_files(
+            allow_multiple=False,
+            file_type=ft.FilePickerFileType.IMAGE,
+        )
+        if files and len(files) > 0:
+            chosen = files[0]
+            if chosen.path:
+                attachment["kind"] = "image"
+                attachment["path"] = chosen.path
+                attachment["name"] = chosen.name or os.path.basename(chosen.path)
+                preview_thumb.src = chosen.path
+                preview_thumb.visible = True
+                preview_doc_icon.visible = False
+                preview_label.value = attachment["name"]
+                preview_bar.visible = True
+                page.update()
+
+    async def pick_document(e):
+        files = await file_picker.pick_files(
+            allow_multiple=False,
+            file_type=ft.FilePickerFileType.CUSTOM,
+            allowed_extensions=SUPPORTED_DOC_EXTENSIONS,
+        )
+        if files and len(files) > 0:
+            chosen = files[0]
+            if chosen.path:
+                attachment["kind"] = "doc"
+                attachment["path"] = chosen.path
+                attachment["name"] = chosen.name or os.path.basename(chosen.path)
+                size_str = format_file_size(chosen.path)
+                preview_thumb.visible = False
+                preview_doc_icon.visible = True
+                preview_label.value = (
+                    f"{attachment['name']} ({size_str})" if size_str else attachment["name"]
+                )
+                preview_bar.visible = True
+                page.update()
 
     def build_bubble_row(content_control: ft.Control, is_user: bool) -> ft.Row:
         return ft.Row(
@@ -125,37 +346,111 @@ def main(page: ft.Page):
             ],
         )
 
-    def add_bubble(text: str, is_user: bool):
-        txt_control = ft.Text(
-            text,
-            color=ft.Colors.ON_PRIMARY if is_user else ft.Colors.ON_SECONDARY_CONTAINER,
-            size=15,
-            selectable=True,
+    def add_bubble(
+        text: str,
+        is_user: bool,
+        image_path: str | None = None,
+        doc_name: str | None = None,
+        doc_path: str | None = None,
+    ):
+        items = []
+        fg_color = ft.Colors.ON_PRIMARY if is_user else ft.Colors.ON_SECONDARY_CONTAINER
+
+        if image_path and os.path.exists(image_path):
+            items.append(
+                ft.Image(
+                    src=image_path,
+                    width=256,
+                    height=220,
+                    fit=ft.BoxFit.COVER,
+                    border_radius=12,
+                )
+            )
+
+        if doc_name:
+            size_str = format_file_size(doc_path) if doc_path else ""
+            subtitle = f"Document • {size_str}" if size_str else "Document"
+            items.append(
+                ft.Container(
+                    padding=10,
+                    border_radius=12,
+                    bgcolor=ft.Colors.with_opacity(0.14, fg_color),
+                    content=ft.Row(
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(
+                                icon=ft.Icons.DESCRIPTION_ROUNDED,
+                                color=fg_color,
+                                size=22,
+                            ),
+                            ft.Column(
+                                spacing=2,
+                                tight=True,
+                                expand=True,
+                                controls=[
+                                    ft.Text(
+                                        doc_name,
+                                        color=fg_color,
+                                        size=13,
+                                        weight=ft.FontWeight.W_600,
+                                        max_lines=1,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
+                                    ft.Text(
+                                        subtitle,
+                                        color=ft.Colors.with_opacity(0.8, fg_color),
+                                        size=11,
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                )
+            )
+
+        txt_control = None
+        if text:
+            txt_control = ft.Text(
+                text,
+                color=fg_color,
+                size=15,
+                selectable=True,
+            )
+            items.append(txt_control)
+
+        bubble_content = (
+            ft.Column(spacing=8, tight=True, controls=items)
+            if len(items) > 1
+            else items[0]
         )
-        chat_list.controls.append(build_bubble_row(txt_control, is_user))
+        chat_list.controls.append(build_bubble_row(bubble_content, is_user))
         return txt_control
 
     def create_typing_wave_bubble():
         dot_color = ft.Colors.ON_SECONDARY_CONTAINER
         dots = [
             ft.Container(
-                width=8,
-                height=8,
-                border_radius=4,
+                width=9,
+                height=9,
+                border_radius=5,
                 bgcolor=dot_color,
                 offset=ft.Offset(0, 0),
-                animate_offset=ft.Animation(140, ft.AnimationCurve.EASE_IN_OUT),
+                scale=1.0,
+                animate_offset=ft.Animation(160, ft.AnimationCurve.EASE_IN_OUT),
+                animate_scale=ft.Animation(160, ft.AnimationCurve.EASE_IN_OUT),
             )
             for _ in range(3)
         ]
         wave_row = ft.Row(
-            spacing=6,
+            spacing=7,
+            alignment=ft.MainAxisAlignment.CENTER,
             controls=dots,
         )
         bubble_container = ft.Container(
             content=wave_row,
             bgcolor=ft.Colors.SECONDARY_CONTAINER,
-            padding=ft.Padding(left=14, right=14, top=14, bottom=14),
+            padding=ft.Padding(left=16, right=16, top=14, bottom=14),
             border_radius=16,
         )
         row_control = ft.Row(
@@ -166,19 +461,20 @@ def main(page: ft.Page):
 
         stop_event = threading.Event()
 
-        def animate_wave():
-            step = 0.0
+        async def animate_wave():
+            phase = 0.0
             while not stop_event.is_set():
                 for idx, dot in enumerate(dots):
-                    wave_val = math.sin(step - idx * 0.85)
-                    y_shift = -0.55 if wave_val > 0 else 0.15
-                    dot.offset = ft.Offset(0, y_shift)
+                    s = math.sin(phase - idx * 0.9)
+                    y_pos = -1.15 * max(0.0, s) + 0.25 * max(0.0, -s)
+                    dot.offset = ft.Offset(0, y_pos)
+                    dot.scale = 1.25 if s > 0.4 else 0.92
                 try:
                     page.update()
                 except Exception:
                     break
-                step += 0.45
-                time.sleep(0.12)
+                phase += 0.55
+                await asyncio.sleep(0.14)
 
         def finish_with_text(final_text: str):
             stop_event.set()
@@ -199,7 +495,7 @@ def main(page: ft.Page):
                 )
             ]
 
-        threading.Thread(target=animate_wave, daemon=True).start()
+        page.run_task(animate_wave)
         return stop_event, finish_with_text
 
     def render_saved_chat():
@@ -208,13 +504,18 @@ def main(page: ft.Page):
         for msg in chat_history:
             role = msg.get("role")
             parts = msg.get("parts", [])
-            text = parts[0].get("text", "") if parts else ""
+            text = ""
+            for p in parts:
+                if "text" in p:
+                    text = p["text"]
+                    break
             if text:
                 add_bubble(text, is_user=(role == "user"))
 
     def clear_chat(e):
         chat_history.clear()
         save_history(chat_history)
+        clear_attachment()
         render_saved_chat()
         page.update()
 
@@ -232,8 +533,62 @@ def main(page: ft.Page):
 
     render_saved_chat()
 
-    def fetch_reply(user_text: str, stop_event: threading.Event, finish_with_text):
-        chat_history.append({"role": "user", "parts": [{"text": user_text}]})
+    def set_inputs_enabled(enabled: bool):
+        user_input.disabled = not enabled
+        send_btn.disabled = not enabled
+        attach_photo_btn.disabled = not enabled
+        attach_doc_btn.disabled = not enabled
+
+    def fetch_reply(
+        user_text: str,
+        att_kind: str | None,
+        att_path: str | None,
+        att_name: str | None,
+        stop_event: threading.Event,
+        finish_with_text,
+    ):
+        user_parts = []
+
+        if att_kind == "image" and att_path and os.path.exists(att_path):
+            try:
+                mime_type, b64_data = encode_image_file(att_path)
+                user_parts.append(
+                    {
+                        "inline_data": {
+                            "mime_type": mime_type,
+                            "data": b64_data,
+                        }
+                    }
+                )
+            except Exception as ex:
+                finish_with_text(f"Photo read nahi ho payi bhai! (Error: {ex})")
+                stop_event.set()
+                set_inputs_enabled(True)
+                page.update()
+                return
+
+            default_prompt = "Is photo ko judge kar aur apna honest reaction de!"
+
+        elif att_kind == "doc" and att_path and os.path.exists(att_path):
+            doc_parts, doc_err = build_document_gemini_parts(att_path)
+            if doc_err or not doc_parts:
+                finish_with_text(doc_err or "Document read nahi ho paya bhai!")
+                stop_event.set()
+                set_inputs_enabled(True)
+                page.update()
+                return
+            user_parts.extend(doc_parts)
+            default_prompt = (
+                f"Is document ({att_name or 'file'}) ko check kar, main baatein bata, aur apna reaction de!"
+            )
+        else:
+            default_prompt = ""
+
+        prompt_text = user_text or default_prompt
+        if prompt_text:
+            user_parts.append({"text": prompt_text})
+
+        chat_history.append({"role": "user", "parts": user_parts})
         save_history(chat_history)
 
         if not API_KEY:
@@ -241,8 +596,7 @@ def main(page: ft.Page):
                 "GEMINI_API_KEY set nahi hai bhai! .env ya environment variable mein key daal."
             )
             stop_event.set()
-            user_input.disabled = False
-            send_btn.disabled = False
+            set_inputs_enabled(True)
             page.update()
             return
 
@@ -258,7 +612,7 @@ def main(page: ft.Page):
             for model in MODELS:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 try:
-                    res = requests.post(url, headers=HEADERS, json=payload, timeout=20)
+                    res = requests.post(url, headers=HEADERS, json=payload, timeout=30)
                     if res.status_code in (429, 503):
                         last_err = f"{res.status_code} on {model}"
                         time.sleep(0.8)
@@ -283,29 +637,52 @@ def main(page: ft.Page):
             finish_with_text(f"Arey yaar, network hang ho gaya lagta hai! (Error: {last_err})")
 
         stop_event.set()
-        user_input.disabled = False
-        send_btn.disabled = False
+        set_inputs_enabled(True)
         page.update()
 
     def send_message(e):
         text = (user_input.value or "").strip()
-        if not text:
+        att_kind = attachment["kind"]
+        att_path = attachment["path"]
+        att_name = attachment["name"]
+
+        if not text and not att_path:
             return
 
         user_input.value = ""
-        user_input.disabled = True
-        send_btn.disabled = True
+        clear_attachment()
+        set_inputs_enabled(False)
 
-        add_bubble(text, is_user=True)
+        add_bubble(
+            text,
+            is_user=True,
+            image_path=att_path if att_kind == "image" else None,
+            doc_name=att_name if att_kind == "doc" else None,
+            doc_path=att_path if att_kind == "doc" else None,
+        )
         stop_event, finish_with_text = create_typing_wave_bubble()
         page.update()
 
         threading.Thread(
-            target=fetch_reply, args=(text, stop_event, finish_with_text), daemon=True
+            target=fetch_reply,
+            args=(text, att_kind, att_path, att_name, stop_event, finish_with_text),
+            daemon=True,
         ).start()
 
+    attach_photo_btn = ft.IconButton(
+        icon=ft.Icons.ADD_PHOTO_ALTERNATE_ROUNDED,
+        icon_color=ft.Colors.PRIMARY,
+        tooltip="Upload Photo to Judge",
+        on_click=pick_image,
+    )
+    attach_doc_btn = ft.IconButton(
+        icon=ft.Icons.ATTACH_FILE_ROUNDED,
+        icon_color=ft.Colors.PRIMARY,
+        tooltip="Upload Document",
+        on_click=pick_document,
+    )
     user_input = ft.TextField(
-        hint_text="Bol bhai, kya chal raha hai...",
+        hint_text="Bol bhai, ya photo/doc bhej...",
         expand=True,
         border_radius=24,
         on_submit=send_message,
@@ -319,7 +696,17 @@ def main(page: ft.Page):
     input_bar = ft.Container(
         padding=10,
         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
-        content=ft.Row([user_input, send_btn]),
+        content=ft.Column(
+            spacing=6,
+            tight=True,
+            controls=[
+                preview_bar,
+                ft.Row(
+                    spacing=2,
+                    controls=[attach_photo_btn, attach_doc_btn, user_input, send_btn],
+                ),
+            ],
+        ),
     )
 
     page.add(
