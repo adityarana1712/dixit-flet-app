@@ -19,3 +19,4 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+src/assets/config.json

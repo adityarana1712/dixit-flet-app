@@ -16,14 +16,64 @@ SUPPORTED_DOC_EXTENSIONS = sorted(
 )
 MAX_TEXT_CHARS = 24000
 
+STORAGE_DIR = os.getenv("FLET_APP_STORAGE_DATA") or os.path.dirname(os.path.abspath(__file__))
+HISTORY_FILE = os.path.join(STORAGE_DIR, "dixit_chat_history.json")
+LOCAL_KEY_FILE = os.path.join(STORAGE_DIR, "dixit_api_key.json")
+
+
+def _load_saved_device_key() -> str:
+    if os.path.exists(LOCAL_KEY_FILE):
+        try:
+            with open(LOCAL_KEY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return (data.get("GEMINI_API_KEY") or "").strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _save_device_key(key: str):
+    try:
+        os.makedirs(STORAGE_DIR, exist_ok=True)
+        with open(LOCAL_KEY_FILE, "w", encoding="utf-8") as f:
+            json.dump({"GEMINI_API_KEY": key.strip()}, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _load_bundled_asset_key() -> str:
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    cwd = os.getcwd()
+    candidate_paths = [
+        os.path.join(base_dir, "assets", "config.json"),
+        os.path.join(cwd, "assets", "config.json"),
+        os.path.join(cwd, "src", "assets", "config.json"),
+        "assets/config.json",
+    ]
+    for cfg_path in candidate_paths:
+        if os.path.exists(cfg_path):
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        val = (data.get("GEMINI_API_KEY") or "").strip()
+                        if val:
+                            return val
+            except Exception:
+                pass
+    return ""
+
 
 def load_api_key() -> str:
-    # 1. Check environment variable first
-    key = (os.getenv("GEMINI_API_KEY") or "").strip()
-    if key:
-        return key
+    saved_key = _load_saved_device_key()
+    if saved_key:
+        return saved_key
 
-    # 2. Fallback to .env in the project root (Dixit/.env)
+    env_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+
     env_path = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"
     )
@@ -36,15 +86,17 @@ def load_api_key() -> str:
                         continue
                     k, v = line.split("=", 1)
                     if k.strip() == "GEMINI_API_KEY":
-                        return v.strip().strip('"').strip("'")
+                        val = v.strip().strip('"').strip("'")
+                        if val:
+                            return val
         except Exception:
             pass
-    return ""
 
+    return _load_bundled_asset_key()
 
-API_KEY = load_api_key()
 
 MODELS = [
+    "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
@@ -53,10 +105,6 @@ MODELS = [
     "gemini-4-argon",
     "gemini-3.7-flash",
 ]
-HEADERS = {
-    "Content-Type": "application/json",
-    "X-goog-api-key": API_KEY,
-}
 
 
 def get_dynamic_system_prompt() -> str:
@@ -90,11 +138,8 @@ How You Give Suggestions (Smart + Funny):
 
 
 STARTER_GREETING = (
-    "Aara Ashu! Kya scene hai bhai? Koi photo judge karwani hai, document dikhana hai, ya kisi cheez pe overthinking chal rahi hai?"
+    "Aur Ashu! Kya scene hai bhai? Koi photo judge karwani hai, document dikhana hai, ya kisi cheez pe overthinking chal rahi hai?"
 )
-
-STORAGE_DIR = os.getenv("FLET_APP_STORAGE_DATA") or os.path.dirname(os.path.abspath(__file__))
-HISTORY_FILE = os.path.join(STORAGE_DIR, "dixit_chat_history.json")
 
 
 def load_history() -> list:
@@ -519,15 +564,63 @@ def main(page: ft.Page):
         render_saved_chat()
         page.update()
 
+    key_field = ft.TextField(
+        label="Gemini API Key",
+        password=True,
+        can_reveal_password=True,
+        value=_load_saved_device_key(),
+    )
+
+    def close_key_dialog(e=None):
+        key_dialog.open = False
+        page.update()
+
+    def save_key_from_dialog(e=None):
+        entered = (key_field.value or "").strip()
+        _save_device_key(entered)
+        key_dialog.open = False
+        page.update()
+
+    key_dialog = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Set Gemini API Key"),
+        content=ft.Column(
+            tight=True,
+            spacing=8,
+            controls=[
+                ft.Text(
+                    "Is device par Gemini API key save kar le bhai:",
+                    size=13,
+                ),
+                key_field,
+            ],
+        ),
+        actions=[
+            ft.TextButton("Cancel", on_click=close_key_dialog),
+            ft.Button("Save Key", on_click=save_key_from_dialog),
+        ],
+    )
+    page.overlay.append(key_dialog)
+
+    def open_key_dialog(e):
+        key_field.value = _load_saved_device_key() or load_api_key()
+        key_dialog.open = True
+        page.update()
+
     page.appbar = ft.AppBar(
         title=ft.Text("Dixit", weight=ft.FontWeight.BOLD),
         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
         actions=[
             ft.IconButton(
+                icon=ft.Icons.KEY_ROUNDED,
+                tooltip="Set Gemini API Key",
+                on_click=open_key_dialog,
+            ),
+            ft.IconButton(
                 icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
                 tooltip="Clear Chat",
                 on_click=clear_chat,
-            )
+            ),
         ],
     )
 
@@ -588,14 +681,20 @@ def main(page: ft.Page):
         if prompt_text:
             user_parts.append({"text": prompt_text})
 
-        if not API_KEY:
+        active_key = load_api_key()
+        if not active_key:
             finish_with_text(
-                "GEMINI_API_KEY set nahi hai bhai! Project root mein .env ya environment variable mein key daal."
+                "GEMINI_API_KEY set nahi hai bhai! Upar key icon tap karke key daal ya .env mein set kar."
             )
             stop_event.set()
             set_inputs_enabled(True)
             page.update()
             return
+
+        request_headers = {
+            "Content-Type": "application/json",
+            "X-goog-api-key": active_key,
+        }
 
         chat_history.append({"role": "user", "parts": user_parts})
         save_history(chat_history)
@@ -612,17 +711,25 @@ def main(page: ft.Page):
             for model in MODELS:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 try:
-                    res = requests.post(url, headers=HEADERS, json=payload, timeout=30)
+                    res = requests.post(
+                        url, headers=request_headers, json=payload, timeout=30
+                    )
                     if res.status_code in (429, 503):
                         last_err = f"{res.status_code} on {model}"
-                        print(f"DEBUG [{model}] {res.status_code}: {res.text[:250]}")
                         time.sleep(0.8)
                         continue
                     if not res.ok:
-                        print(f"DEBUG [{model}] {res.status_code}: {res.text[:250]}")
-                    res.raise_for_status()
+                        last_err = f"{res.status_code} on {model}: {res.text[:180]}"
+                        continue
                     data = res.json()
-                    bot_reply = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    parts = data["candidates"][0]["content"]["parts"]
+                    bot_reply = next(
+                        (p["text"].strip() for p in parts if "text" in p and p["text"].strip()),
+                        "",
+                    )
+                    if not bot_reply:
+                        last_err = f"Empty text response from {model}"
+                        continue
                     chat_history.append({"role": "model", "parts": [{"text": bot_reply}]})
                     save_history(chat_history)
                     finish_with_text(bot_reply)
