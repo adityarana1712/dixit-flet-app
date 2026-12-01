@@ -18,10 +18,12 @@ MAX_TEXT_CHARS = 24000
 
 
 def load_api_key() -> str:
+    # 1. Check environment variable first
     key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if key:
         return key
 
+    # 2. Fallback to .env in the project root (Dixit/.env)
     env_path = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"
     )
@@ -88,7 +90,7 @@ How You Give Suggestions (Smart + Funny):
 
 
 STARTER_GREETING = (
-    "Aur Ashu! Kya scene hai bhai? Koi photo judge karwani hai, document dikhana hai, ya kisi cheez pe overthinking chal rahi hai?"
+    "Aara Ashu! Kya scene hai bhai? Koi photo judge karwani hai, document dikhana hai, ya kisi cheez pe overthinking chal rahi hai?"
 )
 
 STORAGE_DIR = os.getenv("FLET_APP_STORAGE_DATA") or os.path.dirname(os.path.abspath(__file__))
@@ -108,7 +110,6 @@ def load_history() -> list:
 
 
 def save_history(history: list):
-    # Strip bulky base64 blobs and raw file dumps when saving to disk
     sanitized = []
     for msg in history:
         role = msg.get("role", "user")
@@ -232,9 +233,8 @@ def main(page: ft.Page):
     chat_history = load_history()
     chat_list = ft.ListView(expand=True, spacing=12, auto_scroll=True, padding=15)
 
-    # Track currently selected image or document before sending
     attachment = {
-        "kind": None,  # "image" or "doc"
+        "kind": None,
         "path": None,
         "name": None,
     }
@@ -588,17 +588,17 @@ def main(page: ft.Page):
         if prompt_text:
             user_parts.append({"text": prompt_text})
 
-        chat_history.append({"role": "user", "parts": user_parts})
-        save_history(chat_history)
-
         if not API_KEY:
             finish_with_text(
-                "GEMINI_API_KEY set nahi hai bhai! .env ya environment variable mein key daal."
+                "GEMINI_API_KEY set nahi hai bhai! Project root mein .env ya environment variable mein key daal."
             )
             stop_event.set()
             set_inputs_enabled(True)
             page.update()
             return
+
+        chat_history.append({"role": "user", "parts": user_parts})
+        save_history(chat_history)
 
         payload = {
             "system_instruction": {"parts": [{"text": get_dynamic_system_prompt()}]},
@@ -615,8 +615,11 @@ def main(page: ft.Page):
                     res = requests.post(url, headers=HEADERS, json=payload, timeout=30)
                     if res.status_code in (429, 503):
                         last_err = f"{res.status_code} on {model}"
+                        print(f"DEBUG [{model}] {res.status_code}: {res.text[:250]}")
                         time.sleep(0.8)
                         continue
+                    if not res.ok:
+                        print(f"DEBUG [{model}] {res.status_code}: {res.text[:250]}")
                     res.raise_for_status()
                     data = res.json()
                     bot_reply = data["candidates"][0]["content"]["parts"][0]["text"].strip()
