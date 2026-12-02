@@ -14,11 +14,16 @@ TEXT_DOC_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".py", ".log", ".yaml", "
 SUPPORTED_DOC_EXTENSIONS = sorted(
     [ext.lstrip(".") for ext in (TEXT_DOC_EXTENSIONS | {".pdf", ".docx"})]
 )
+MAX_ATTACHMENTS = 15
 MAX_TEXT_CHARS = 24000
 
 STORAGE_DIR = os.getenv("FLET_APP_STORAGE_DATA") or os.path.dirname(os.path.abspath(__file__))
 HISTORY_FILE = os.path.join(STORAGE_DIR, "dixit_chat_history.json")
 LOCAL_KEY_FILE = os.path.join(STORAGE_DIR, "dixit_api_key.json")
+
+
+def current_timestamp() -> str:
+    return datetime.datetime.now().strftime("%I:%M %p").lstrip("0")
 
 
 def _load_saved_device_key() -> str:
@@ -126,8 +131,8 @@ Personality & Clean Humor Style:
 - When Ashu stresses too much, keep things light and grounded ("Tension lene ka nahi, dene ka hai").
 
 How You Judge Pictures & Documents:
-- When Ashu sends a picture (outfit, selfie, food, setup, bike/ride, scenery, or anything else), judge it honestly like a real best friend who notices every detail.
-- When Ashu sends a document (PDF, notes, resume, code/log, CSV/JSON, or text), scan the core points quickly like a sharp buddy—spot anything important or odd with a touch of CID detective flair, and give practical, easy-to-follow takeaways.
+- When Ashu sends one or multiple pictures (outfit, selfie, food, setup, bike/ride, scenery, or anything else), judge them honestly like a real best friend who notices every detail.
+- When Ashu sends one or multiple documents (PDF, notes, resume, code/log, CSV/JSON, or text), scan the core points quickly like a sharp buddy—spot anything important or odd with a touch of CID detective flair, and give practical, easy-to-follow takeaways.
 - Use your inner CID detective eye to spot funny or subtle details without overdoing it, keeping every reaction clean, supportive, and fun.
 
 How You Give Suggestions (Smart + Funny):
@@ -159,7 +164,7 @@ def save_history(history: list):
     for msg in history:
         role = msg.get("role", "user")
         clean_parts = []
-        has_image = False
+        image_count = 0
         doc_names = []
         for part in msg.get("parts", []):
             if "text" in part:
@@ -172,13 +177,15 @@ def save_history(history: list):
             elif "inline_data" in part:
                 mime = part["inline_data"].get("mime_type", "")
                 if mime.startswith("image/"):
-                    has_image = True
+                    image_count += 1
                 elif mime == "application/pdf":
                     doc_names.append("Attached Document: PDF")
 
         prefix_tags = []
-        if has_image:
+        if image_count == 1:
             prefix_tags.append("[Photo]")
+        elif image_count > 1:
+            prefix_tags.append(f"[{image_count} Photos]")
         for d in doc_names:
             prefix_tags.append(f"[{d}]")
 
@@ -188,7 +195,10 @@ def save_history(history: list):
             clean_parts[0]["text"] = f"{' '.join(prefix_tags)} {clean_parts[0]['text']}"
 
         if clean_parts:
-            sanitized.append({"role": role, "parts": clean_parts})
+            entry = {"role": role, "parts": clean_parts}
+            if msg.get("timestamp"):
+                entry["timestamp"] = msg["timestamp"]
+            sanitized.append(entry)
 
     try:
         os.makedirs(STORAGE_DIR, exist_ok=True)
@@ -196,6 +206,13 @@ def save_history(history: list):
             json.dump(sanitized, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+def build_api_contents(history: list) -> list:
+    return [
+        {"role": msg.get("role", "user"), "parts": msg.get("parts", [])}
+        for msg in history
+    ]
 
 
 def encode_image_file(file_path: str) -> tuple[str, str]:
@@ -231,7 +248,7 @@ def build_document_gemini_parts(file_path: str) -> tuple[list[dict] | None, str 
             paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
             content = "\n".join(paragraphs)
             if not content:
-                return None, "Is DOCX file mein readable text nahi mila bhai."
+                return None, f"`{filename}` mein readable text nahi mila bhai."
             if len(content) > MAX_TEXT_CHARS:
                 content = content[:MAX_TEXT_CHARS] + "\n\n[...truncated for brevity...]"
             return [{"text": f"[Attached Document: {filename}]\n{content}"}], None
@@ -241,19 +258,19 @@ def build_document_gemini_parts(file_path: str) -> tuple[list[dict] | None, str 
                 "DOCX padhne ke liye `python-docx` package install karna padega (.venv mein `pip install python-docx`).",
             )
         except Exception as ex:
-            return None, f"DOCX read nahi ho paya: {ex}"
+            return None, f"`{filename}` DOCX read nahi ho paya: {ex}"
 
     if ext in TEXT_DOC_EXTENSIONS:
         try:
             with open(file_path, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
             if not content.strip():
-                return None, "Ye document khaali lag raha hai bhai."
+                return None, f"`{filename}` khaali lag raha hai bhai."
             if len(content) > MAX_TEXT_CHARS:
                 content = content[:MAX_TEXT_CHARS] + "\n\n[...truncated for brevity...]"
             return [{"text": f"[Attached Document: {filename}]\n{content}"}], None
         except Exception as ex:
-            return None, f"Document read nahi ho paya: {ex}"
+            return None, f"`{filename}` read nahi ho paya: {ex}"
 
     return None, f"`{ext}` format abhi supported nahi hai bhai. PDF, TXT, MD, CSV, JSON, PY, ya DOCX bhej."
 
@@ -278,59 +295,135 @@ def main(page: ft.Page):
     chat_history = load_history()
     chat_list = ft.ListView(expand=True, spacing=12, auto_scroll=True, padding=15)
 
-    attachment = {
-        "kind": None,
-        "path": None,
-        "name": None,
-    }
+    # List of dicts: {"kind": "image" | "doc", "path": str, "name": str}
+    attachments: list[dict] = []
 
-    preview_thumb = ft.Image(
-        src="",
-        width=54,
-        height=54,
-        fit=ft.BoxFit.COVER,
-        border_radius=8,
-        visible=False,
-    )
-    preview_doc_icon = ft.Icon(
-        icon=ft.Icons.DESCRIPTION_ROUNDED,
-        size=34,
-        color=ft.Colors.PRIMARY,
-        visible=False,
-    )
-    preview_label = ft.Text(
-        "",
-        size=13,
+    preview_items_row = ft.Row(
+        spacing=8,
+        scroll=ft.ScrollMode.AUTO,
         expand=True,
-        max_lines=1,
-        overflow=ft.TextOverflow.ELLIPSIS,
     )
+    preview_summary_text = ft.Text(
+        "",
+        size=12,
+        weight=ft.FontWeight.W_500,
+    )
+
+    def refresh_preview_bar():
+        preview_items_row.controls.clear()
+        if not attachments:
+            preview_bar.visible = False
+            return
+
+        img_count = sum(1 for a in attachments if a["kind"] == "image")
+        doc_count = sum(1 for a in attachments if a["kind"] == "doc")
+        parts_label = []
+        if img_count:
+            parts_label.append(f"{img_count} photo{'s' if img_count > 1 else ''}")
+        if doc_count:
+            parts_label.append(f"{doc_count} doc{'s' if doc_count > 1 else ''}")
+        preview_summary_text.value = f"Selected ({len(attachments)}/{MAX_ATTACHMENTS}): " + ", ".join(parts_label)
+
+        for idx, item in enumerate(attachments):
+            def make_remove_handler(i: int):
+                def _remove(e):
+                    if 0 <= i < len(attachments):
+                        attachments.pop(i)
+                        refresh_preview_bar()
+                        page.update()
+                return _remove
+
+            if item["kind"] == "image":
+                chip = ft.Container(
+                    width=62,
+                    height=62,
+                    border_radius=10,
+                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                    content=ft.Stack(
+                        expand=True,
+                        controls=[
+                            ft.Image(
+                                src=item["path"],
+                                width=62,
+                                height=62,
+                                fit=ft.BoxFit.COVER,
+                            ),
+                            ft.Container(
+                                right=2,
+                                top=2,
+                                bgcolor=ft.Colors.with_opacity(0.65, ft.Colors.BLACK),
+                                border_radius=10,
+                                padding=2,
+                                content=ft.Icon(
+                                    icon=ft.Icons.CLOSE_ROUNDED,
+                                    size=14,
+                                    color=ft.Colors.WHITE,
+                                ),
+                                on_click=make_remove_handler(idx),
+                            ),
+                        ],
+                    ),
+                )
+            else:
+                chip = ft.Container(
+                    padding=ft.Padding(left=8, right=6, top=6, bottom=6),
+                    border_radius=10,
+                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+                    content=ft.Row(
+                        spacing=6,
+                        tight=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(
+                                icon=ft.Icons.DESCRIPTION_ROUNDED,
+                                size=20,
+                                color=ft.Colors.PRIMARY,
+                            ),
+                            ft.Text(
+                                item["name"],
+                                size=12,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                                width=95,
+                            ),
+                            ft.Icon(
+                                icon=ft.Icons.CLOSE_ROUNDED,
+                                size=15,
+                                on_click=make_remove_handler(idx),
+                            ),
+                        ],
+                    ),
+                )
+            preview_items_row.controls.append(chip)
+
+        preview_bar.visible = True
 
     def clear_attachment(e=None):
-        attachment["kind"] = None
-        attachment["path"] = None
-        attachment["name"] = None
-        preview_thumb.visible = False
-        preview_doc_icon.visible = False
-        preview_bar.visible = False
-        page.update()
+        attachments.clear()
+        refresh_preview_bar()
+        if e is not None:
+            page.update()
 
     preview_bar = ft.Container(
         visible=False,
         padding=ft.Padding(left=12, right=8, top=6, bottom=6),
         bgcolor=ft.Colors.SURFACE_CONTAINER,
-        content=ft.Row(
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            spacing=10,
+        content=ft.Column(
+            spacing=6,
+            tight=True,
             controls=[
-                preview_thumb,
-                preview_doc_icon,
-                preview_label,
-                ft.IconButton(
-                    icon=ft.Icons.CLOSE_ROUNDED,
-                    tooltip="Remove attachment",
-                    on_click=clear_attachment,
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        preview_summary_text,
+                        ft.IconButton(
+                            icon=ft.Icons.CLOSE_ROUNDED,
+                            tooltip="Clear all attachments",
+                            on_click=clear_attachment,
+                        ),
+                    ],
                 ),
+                preview_items_row,
             ],
         ),
     )
@@ -338,44 +431,58 @@ def main(page: ft.Page):
     file_picker = ft.FilePicker()
     page.services.append(file_picker)
 
+    def _add_picked_files(files, kind: str):
+        if not files:
+            return
+        remaining = MAX_ATTACHMENTS - len(attachments)
+        if remaining <= 0:
+            return
+        existing_paths = {a["path"] for a in attachments}
+        added = 0
+        for chosen in files:
+            if added >= remaining:
+                break
+            if chosen.path and chosen.path not in existing_paths:
+                attachments.append(
+                    {
+                        "kind": kind,
+                        "path": chosen.path,
+                        "name": chosen.name or os.path.basename(chosen.path),
+                    }
+                )
+                existing_paths.add(chosen.path)
+                added += 1
+        if added > 0:
+            refresh_preview_bar()
+            page.update()
+
     async def pick_image(e):
         files = await file_picker.pick_files(
-            allow_multiple=False,
+            allow_multiple=True,
             file_type=ft.FilePickerFileType.IMAGE,
         )
-        if files and len(files) > 0:
-            chosen = files[0]
-            if chosen.path:
-                attachment["kind"] = "image"
-                attachment["path"] = chosen.path
-                attachment["name"] = chosen.name or os.path.basename(chosen.path)
-                preview_thumb.src = chosen.path
-                preview_thumb.visible = True
-                preview_doc_icon.visible = False
-                preview_label.value = attachment["name"]
-                preview_bar.visible = True
-                page.update()
+        _add_picked_files(files, "image")
 
     async def pick_document(e):
         files = await file_picker.pick_files(
-            allow_multiple=False,
+            allow_multiple=True,
             file_type=ft.FilePickerFileType.CUSTOM,
             allowed_extensions=SUPPORTED_DOC_EXTENSIONS,
         )
-        if files and len(files) > 0:
-            chosen = files[0]
-            if chosen.path:
-                attachment["kind"] = "doc"
-                attachment["path"] = chosen.path
-                attachment["name"] = chosen.name or os.path.basename(chosen.path)
-                size_str = format_file_size(chosen.path)
-                preview_thumb.visible = False
-                preview_doc_icon.visible = True
-                preview_label.value = (
-                    f"{attachment['name']} ({size_str})" if size_str else attachment["name"]
+        _add_picked_files(files, "doc")
+
+    def build_timestamp_footer(ts_text: str, fg_color) -> ft.Row:
+        return ft.Row(
+            alignment=ft.MainAxisAlignment.END,
+            tight=True,
+            controls=[
+                ft.Text(
+                    ts_text,
+                    size=10.5,
+                    color=ft.Colors.with_opacity(0.68, fg_color),
                 )
-                preview_bar.visible = True
-                page.update()
+            ],
+        )
 
     def build_bubble_row(content_control: ft.Control, is_user: bool) -> ft.Row:
         return ft.Row(
@@ -384,75 +491,95 @@ def main(page: ft.Page):
                 ft.Container(
                     content=content_control,
                     bgcolor=ft.Colors.PRIMARY if is_user else ft.Colors.SECONDARY_CONTAINER,
-                    padding=12,
+                    padding=ft.Padding(left=12, right=12, top=10, bottom=7),
                     border_radius=16,
                     width=280,
                 )
             ],
         )
 
+    def build_doc_card(doc_name: str, doc_path: str | None, fg_color) -> ft.Container:
+        size_str = format_file_size(doc_path) if doc_path else ""
+        subtitle = f"Document • {size_str}" if size_str else "Document"
+        return ft.Container(
+            padding=10,
+            border_radius=12,
+            bgcolor=ft.Colors.with_opacity(0.14, fg_color),
+            content=ft.Row(
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(
+                        icon=ft.Icons.DESCRIPTION_ROUNDED,
+                        color=fg_color,
+                        size=22,
+                    ),
+                    ft.Column(
+                        spacing=2,
+                        tight=True,
+                        expand=True,
+                        controls=[
+                            ft.Text(
+                                doc_name,
+                                color=fg_color,
+                                size=13,
+                                weight=ft.FontWeight.W_600,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                            ),
+                            ft.Text(
+                                subtitle,
+                                color=ft.Colors.with_opacity(0.8, fg_color),
+                                size=11,
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
     def add_bubble(
         text: str,
         is_user: bool,
-        image_path: str | None = None,
-        doc_name: str | None = None,
-        doc_path: str | None = None,
+        image_paths: list[str] | None = None,
+        docs: list[dict] | None = None,
+        timestamp: str | None = None,
     ):
         items = []
         fg_color = ft.Colors.ON_PRIMARY if is_user else ft.Colors.ON_SECONDARY_CONTAINER
+        ts_str = timestamp if timestamp is not None else current_timestamp()
 
-        if image_path and os.path.exists(image_path):
+        valid_imgs = [p for p in (image_paths or []) if p and os.path.exists(p)]
+        if len(valid_imgs) == 1:
             items.append(
                 ft.Image(
-                    src=image_path,
+                    src=valid_imgs[0],
                     width=256,
                     height=220,
                     fit=ft.BoxFit.COVER,
                     border_radius=12,
                 )
             )
-
-        if doc_name:
-            size_str = format_file_size(doc_path) if doc_path else ""
-            subtitle = f"Document • {size_str}" if size_str else "Document"
-            items.append(
-                ft.Container(
-                    padding=10,
-                    border_radius=12,
-                    bgcolor=ft.Colors.with_opacity(0.14, fg_color),
-                    content=ft.Row(
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        controls=[
-                            ft.Icon(
-                                icon=ft.Icons.DESCRIPTION_ROUNDED,
-                                color=fg_color,
-                                size=22,
-                            ),
-                            ft.Column(
-                                spacing=2,
-                                tight=True,
-                                expand=True,
-                                controls=[
-                                    ft.Text(
-                                        doc_name,
-                                        color=fg_color,
-                                        size=13,
-                                        weight=ft.FontWeight.W_600,
-                                        max_lines=1,
-                                        overflow=ft.TextOverflow.ELLIPSIS,
-                                    ),
-                                    ft.Text(
-                                        subtitle,
-                                        color=ft.Colors.with_opacity(0.8, fg_color),
-                                        size=11,
-                                    ),
-                                ],
-                            ),
-                        ],
-                    ),
-                )
+        elif len(valid_imgs) > 1:
+            thumb_grid = ft.Row(
+                wrap=True,
+                spacing=6,
+                run_spacing=6,
+                controls=[
+                    ft.Image(
+                        src=img_p,
+                        width=80,
+                        height=80,
+                        fit=ft.BoxFit.COVER,
+                        border_radius=8,
+                    )
+                    for img_p in valid_imgs
+                ],
             )
+            items.append(thumb_grid)
+
+        for d in docs or []:
+            items.append(build_doc_card(d.get("name", "Document"), d.get("path"), fg_color))
 
         txt_control = None
         if text:
@@ -464,8 +591,11 @@ def main(page: ft.Page):
             )
             items.append(txt_control)
 
+        if ts_str:
+            items.append(build_timestamp_footer(ts_str, fg_color))
+
         bubble_content = (
-            ft.Column(spacing=8, tight=True, controls=items)
+            ft.Column(spacing=6, tight=True, controls=items)
             if len(items) > 1
             else items[0]
         )
@@ -521,20 +651,29 @@ def main(page: ft.Page):
                 phase += 0.55
                 await asyncio.sleep(0.14)
 
-        def finish_with_text(final_text: str):
+        def finish_with_text(final_text: str, ts_str: str | None = None):
             stop_event.set()
+            fg_color = ft.Colors.ON_SECONDARY_CONTAINER
+            reply_ts = ts_str or current_timestamp()
             txt_control = ft.Text(
                 final_text,
-                color=ft.Colors.ON_SECONDARY_CONTAINER,
+                color=fg_color,
                 size=15,
                 selectable=True,
             )
-            bubble_container.content = txt_control
+            bubble_body = ft.Column(
+                spacing=4,
+                tight=True,
+                controls=[
+                    txt_control,
+                    build_timestamp_footer(reply_ts, fg_color),
+                ],
+            )
             row_control.controls = [
                 ft.Container(
-                    content=txt_control,
+                    content=bubble_body,
                     bgcolor=ft.Colors.SECONDARY_CONTAINER,
-                    padding=12,
+                    padding=ft.Padding(left=12, right=12, top=10, bottom=7),
                     border_radius=16,
                     width=280,
                 )
@@ -549,13 +688,14 @@ def main(page: ft.Page):
         for msg in chat_history:
             role = msg.get("role")
             parts = msg.get("parts", [])
+            saved_ts = msg.get("timestamp", "")
             text = ""
             for p in parts:
                 if "text" in p:
                     text = p["text"]
                     break
             if text:
-                add_bubble(text, is_user=(role == "user"))
+                add_bubble(text, is_user=(role == "user"), timestamp=saved_ts)
 
     def clear_chat(e):
         chat_history.clear()
@@ -634,17 +774,18 @@ def main(page: ft.Page):
 
     def fetch_reply(
         user_text: str,
-        att_kind: str | None,
-        att_path: str | None,
-        att_name: str | None,
+        batch_attachments: list[dict],
+        user_ts: str,
         stop_event: threading.Event,
         finish_with_text,
     ):
         user_parts = []
+        img_items = [a for a in batch_attachments if a["kind"] == "image" and a.get("path")]
+        doc_items = [a for a in batch_attachments if a["kind"] == "doc" and a.get("path")]
 
-        if att_kind == "image" and att_path and os.path.exists(att_path):
+        for img in img_items:
             try:
-                mime_type, b64_data = encode_image_file(att_path)
+                mime_type, b64_data = encode_image_file(img["path"])
                 user_parts.append(
                     {
                         "inline_data": {
@@ -654,25 +795,39 @@ def main(page: ft.Page):
                     }
                 )
             except Exception as ex:
-                finish_with_text(f"Photo read nahi ho payi bhai! (Error: {ex})")
+                finish_with_text(f"`{img.get('name', 'Photo')}` read nahi ho payi bhai! (Error: {ex})")
                 stop_event.set()
                 set_inputs_enabled(True)
                 page.update()
                 return
 
-            default_prompt = "Is photo ko judge kar aur apna honest reaction de!"
-
-        elif att_kind == "doc" and att_path and os.path.exists(att_path):
-            doc_parts, doc_err = build_document_gemini_parts(att_path)
+        for doc in doc_items:
+            doc_parts, doc_err = build_document_gemini_parts(doc["path"])
             if doc_err or not doc_parts:
-                finish_with_text(doc_err or "Document read nahi ho paya bhai!")
+                finish_with_text(doc_err or f"`{doc.get('name', 'Document')}` read nahi ho paya bhai!")
                 stop_event.set()
                 set_inputs_enabled(True)
                 page.update()
                 return
             user_parts.extend(doc_parts)
+
+        if img_items and doc_items:
             default_prompt = (
-                f"Is document ({att_name or 'file'}) ko check kar, main baatein bata, aur apna reaction de!"
+                f"In {len(img_items)} photos aur {len(doc_items)} documents ko check kar, main baatein bata, aur apna honest reaction de!"
+            )
+        elif len(img_items) > 1:
+            default_prompt = f"In {len(img_items)} photos ko judge kar aur apna honest reaction de!"
+        elif len(img_items) == 1:
+            default_prompt = "Is photo ko judge kar aur apna honest reaction de!"
+        elif len(doc_items) > 1:
+            names_preview = ", ".join(d.get("name", "file") for d in doc_items[:5])
+            default_prompt = (
+                f"In {len(doc_items)} documents ({names_preview}) ko check kar, main baatein bata, aur apna reaction de!"
+            )
+        elif len(doc_items) == 1:
+            d_name = doc_items[0].get("name", "file")
+            default_prompt = (
+                f"Is document ({d_name}) ko check kar, main baatein bata, aur apna reaction de!"
             )
         else:
             default_prompt = ""
@@ -696,12 +851,14 @@ def main(page: ft.Page):
             "X-goog-api-key": active_key,
         }
 
-        chat_history.append({"role": "user", "parts": user_parts})
+        chat_history.append(
+            {"role": "user", "parts": user_parts, "timestamp": user_ts}
+        )
         save_history(chat_history)
 
         payload = {
             "system_instruction": {"parts": [{"text": get_dynamic_system_prompt()}]},
-            "contents": chat_history,
+            "contents": build_api_contents(chat_history),
         }
 
         last_err = None
@@ -712,7 +869,7 @@ def main(page: ft.Page):
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 try:
                     res = requests.post(
-                        url, headers=request_headers, json=payload, timeout=30
+                        url, headers=request_headers, json=payload, timeout=45
                     )
                     if res.status_code in (429, 503):
                         last_err = f"{res.status_code} on {model}"
@@ -730,9 +887,16 @@ def main(page: ft.Page):
                     if not bot_reply:
                         last_err = f"Empty text response from {model}"
                         continue
-                    chat_history.append({"role": "model", "parts": [{"text": bot_reply}]})
+                    reply_ts = current_timestamp()
+                    chat_history.append(
+                        {
+                            "role": "model",
+                            "parts": [{"text": bot_reply}],
+                            "timestamp": reply_ts,
+                        }
+                    )
                     save_history(chat_history)
-                    finish_with_text(bot_reply)
+                    finish_with_text(bot_reply, reply_ts)
                     success = True
                     break
                 except Exception as ex:
@@ -752,13 +916,15 @@ def main(page: ft.Page):
 
     def send_message(e):
         text = (user_input.value or "").strip()
-        att_kind = attachment["kind"]
-        att_path = attachment["path"]
-        att_name = attachment["name"]
+        batch_attachments = list(attachments)
 
-        if not text and not att_path:
+        if not text and not batch_attachments:
             return
 
+        img_paths = [a["path"] for a in batch_attachments if a["kind"] == "image" and a.get("path")]
+        doc_list = [a for a in batch_attachments if a["kind"] == "doc" and a.get("path")]
+
+        user_ts = current_timestamp()
         user_input.value = ""
         clear_attachment()
         set_inputs_enabled(False)
@@ -766,29 +932,29 @@ def main(page: ft.Page):
         add_bubble(
             text,
             is_user=True,
-            image_path=att_path if att_kind == "image" else None,
-            doc_name=att_name if att_kind == "doc" else None,
-            doc_path=att_path if att_kind == "doc" else None,
+            image_paths=img_paths,
+            docs=doc_list,
+            timestamp=user_ts,
         )
         stop_event, finish_with_text = create_typing_wave_bubble()
         page.update()
 
         threading.Thread(
             target=fetch_reply,
-            args=(text, att_kind, att_path, att_name, stop_event, finish_with_text),
+            args=(text, batch_attachments, user_ts, stop_event, finish_with_text),
             daemon=True,
         ).start()
 
     attach_photo_btn = ft.IconButton(
         icon=ft.Icons.ADD_PHOTO_ALTERNATE_ROUNDED,
         icon_color=ft.Colors.PRIMARY,
-        tooltip="Upload Photo to Judge",
+        tooltip="Upload Photos (up to 15)",
         on_click=pick_image,
     )
     attach_doc_btn = ft.IconButton(
         icon=ft.Icons.ATTACH_FILE_ROUNDED,
         icon_color=ft.Colors.PRIMARY,
-        tooltip="Upload Document",
+        tooltip="Upload Documents (up to 15)",
         on_click=pick_document,
     )
     user_input = ft.TextField(
