@@ -26,6 +26,30 @@ def current_timestamp() -> str:
     return datetime.datetime.now().strftime("%I:%M %p").lstrip("0")
 
 
+def current_date_iso() -> str:
+    return datetime.date.today().isoformat()
+
+
+def format_chat_day_label(date_iso: str) -> str:
+    if not date_iso:
+        return "Today"
+    try:
+        msg_date = datetime.date.fromisoformat(date_iso)
+    except ValueError:
+        return date_iso
+
+    today = datetime.date.today()
+    delta_days = (today - msg_date).days
+
+    if delta_days == 0:
+        return "Today"
+    if delta_days == 1:
+        return "Yesterday"
+    if 1 < delta_days < 7:
+        return msg_date.strftime("%A")
+    return msg_date.strftime("%d/%m/%Y")
+
+
 def _load_saved_device_key() -> str:
     if os.path.exists(LOCAL_KEY_FILE):
         try:
@@ -198,6 +222,8 @@ def save_history(history: list):
             entry = {"role": role, "parts": clean_parts}
             if msg.get("timestamp"):
                 entry["timestamp"] = msg["timestamp"]
+            if msg.get("date"):
+                entry["date"] = msg["date"]
             sanitized.append(entry)
 
     try:
@@ -294,6 +320,7 @@ def main(page: ft.Page):
 
     chat_history = load_history()
     chat_list = ft.ListView(expand=True, spacing=12, auto_scroll=True, padding=15)
+    last_rendered_day = {"label": None}
 
     # List of dicts: {"kind": "image" | "doc", "path": str, "name": str}
     attachments: list[dict] = []
@@ -471,6 +498,30 @@ def main(page: ft.Page):
         )
         _add_picked_files(files, "doc")
 
+    def maybe_add_day_divider(date_iso: str | None):
+        day_label = format_chat_day_label(date_iso or current_date_iso())
+        if last_rendered_day["label"] == day_label:
+            return
+        last_rendered_day["label"] = day_label
+        chat_list.controls.append(
+            ft.Row(
+                alignment=ft.MainAxisAlignment.CENTER,
+                controls=[
+                    ft.Container(
+                        padding=ft.Padding(left=12, right=12, top=4, bottom=4),
+                        border_radius=12,
+                        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+                        content=ft.Text(
+                            day_label,
+                            size=11.5,
+                            weight=ft.FontWeight.W_500,
+                            color=ft.Colors.ON_SURFACE_VARIANT,
+                        ),
+                    )
+                ],
+            )
+        )
+
     def build_timestamp_footer(ts_text: str, fg_color) -> ft.Row:
         return ft.Row(
             alignment=ft.MainAxisAlignment.END,
@@ -544,7 +595,9 @@ def main(page: ft.Page):
         image_paths: list[str] | None = None,
         docs: list[dict] | None = None,
         timestamp: str | None = None,
+        date_iso: str | None = None,
     ):
+        maybe_add_day_divider(date_iso)
         items = []
         fg_color = ft.Colors.ON_PRIMARY if is_user else ft.Colors.ON_SECONDARY_CONTAINER
         ts_str = timestamp if timestamp is not None else current_timestamp()
@@ -603,6 +656,7 @@ def main(page: ft.Page):
         return txt_control
 
     def create_typing_wave_bubble():
+        maybe_add_day_divider(current_date_iso())
         dot_color = ft.Colors.ON_SECONDARY_CONTAINER
         dots = [
             ft.Container(
@@ -684,18 +738,29 @@ def main(page: ft.Page):
 
     def render_saved_chat():
         chat_list.controls.clear()
-        add_bubble(STARTER_GREETING, is_user=False)
+        last_rendered_day["label"] = None
+        first_saved_date = next(
+            (m.get("date") for m in chat_history if m.get("date")),
+            current_date_iso(),
+        )
+        add_bubble(STARTER_GREETING, is_user=False, date_iso=first_saved_date)
         for msg in chat_history:
             role = msg.get("role")
             parts = msg.get("parts", [])
             saved_ts = msg.get("timestamp", "")
+            saved_date = msg.get("date") or current_date_iso()
             text = ""
             for p in parts:
                 if "text" in p:
                     text = p["text"]
                     break
             if text:
-                add_bubble(text, is_user=(role == "user"), timestamp=saved_ts)
+                add_bubble(
+                    text,
+                    is_user=(role == "user"),
+                    timestamp=saved_ts,
+                    date_iso=saved_date,
+                )
 
     def clear_chat(e):
         chat_history.clear()
@@ -776,6 +841,7 @@ def main(page: ft.Page):
         user_text: str,
         batch_attachments: list[dict],
         user_ts: str,
+        user_date: str,
         stop_event: threading.Event,
         finish_with_text,
     ):
@@ -852,7 +918,12 @@ def main(page: ft.Page):
         }
 
         chat_history.append(
-            {"role": "user", "parts": user_parts, "timestamp": user_ts}
+            {
+                "role": "user",
+                "parts": user_parts,
+                "timestamp": user_ts,
+                "date": user_date,
+            }
         )
         save_history(chat_history)
 
@@ -888,11 +959,13 @@ def main(page: ft.Page):
                         last_err = f"Empty text response from {model}"
                         continue
                     reply_ts = current_timestamp()
+                    reply_date = current_date_iso()
                     chat_history.append(
                         {
                             "role": "model",
                             "parts": [{"text": bot_reply}],
                             "timestamp": reply_ts,
+                            "date": reply_date,
                         }
                     )
                     save_history(chat_history)
@@ -925,6 +998,7 @@ def main(page: ft.Page):
         doc_list = [a for a in batch_attachments if a["kind"] == "doc" and a.get("path")]
 
         user_ts = current_timestamp()
+        user_date = current_date_iso()
         user_input.value = ""
         clear_attachment()
         set_inputs_enabled(False)
@@ -935,13 +1009,14 @@ def main(page: ft.Page):
             image_paths=img_paths,
             docs=doc_list,
             timestamp=user_ts,
+            date_iso=user_date,
         )
         stop_event, finish_with_text = create_typing_wave_bubble()
         page.update()
 
         threading.Thread(
             target=fetch_reply,
-            args=(text, batch_attachments, user_ts, stop_event, finish_with_text),
+            args=(text, batch_attachments, user_ts, user_date, stop_event, finish_with_text),
             daemon=True,
         ).start()
 
