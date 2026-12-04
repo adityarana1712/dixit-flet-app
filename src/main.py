@@ -1,4 +1,5 @@
 import os
+import io
 import json
 import math
 import time
@@ -15,7 +16,9 @@ SUPPORTED_DOC_EXTENSIONS = sorted(
     [ext.lstrip(".") for ext in (TEXT_DOC_EXTENSIONS | {".pdf", ".docx"})]
 )
 MAX_ATTACHMENTS = 15
-MAX_TEXT_CHARS = 24000
+MAX_TEXT_CHARS = 18000
+MAX_CONTEXT_MESSAGES = 10
+MAX_IMAGE_SIDE = 1280
 
 STORAGE_DIR = os.getenv("FLET_APP_STORAGE_DATA") or os.path.dirname(os.path.abspath(__file__))
 HISTORY_FILE = os.path.join(STORAGE_DIR, "dixit_chat_history.json")
@@ -128,11 +131,6 @@ MODELS = [
     "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-4-neon",
-    "gemini-4-hydrogen",
-    "gemini-4-argon",
-    "gemini-3.7-flash",
 ]
 
 
@@ -235,9 +233,10 @@ def save_history(history: list):
 
 
 def build_api_contents(history: list) -> list:
+    recent = history[-MAX_CONTEXT_MESSAGES:]
     return [
         {"role": msg.get("role", "user"), "parts": msg.get("parts", [])}
-        for msg in history
+        for msg in recent
     ]
 
 
@@ -245,9 +244,27 @@ def encode_image_file(file_path: str) -> tuple[str, str]:
     mime_type, _ = mimetypes.guess_type(file_path)
     if not mime_type or not mime_type.startswith("image/"):
         mime_type = "image/jpeg"
-    with open(file_path, "rb") as f:
-        b64_data = base64.b64encode(f.read()).decode("utf-8")
-    return mime_type, b64_data
+
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(file_path) as img:
+            img = img.convert("RGB")
+            w, h = img.size
+            largest = max(w, h)
+            if largest > MAX_IMAGE_SIDE:
+                scale = MAX_IMAGE_SIDE / float(largest)
+                img = img.resize(
+                    (max(1, int(w * scale)), max(1, int(h * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=82, optimize=True)
+            return "image/jpeg", base64.b64encode(buf.getvalue()).decode("utf-8")
+    except Exception:
+        with open(file_path, "rb") as f:
+            b64_data = base64.b64encode(f.read()).decode("utf-8")
+        return mime_type, b64_data
 
 
 def build_document_gemini_parts(file_path: str) -> tuple[list[dict] | None, str | None]:
@@ -322,7 +339,6 @@ def main(page: ft.Page):
     chat_list = ft.ListView(expand=True, spacing=12, auto_scroll=True, padding=15)
     last_rendered_day = {"label": None}
 
-    # List of dicts: {"kind": "image" | "doc", "path": str, "name": str}
     attachments: list[dict] = []
 
     preview_items_row = ft.Row(
@@ -932,51 +948,50 @@ def main(page: ft.Page):
             "contents": build_api_contents(chat_history),
         }
 
+        has_heavy_media = bool(img_items or doc_items)
+        req_timeout = 35 if has_heavy_media else 20
+
         last_err = None
         success = False
 
-        for attempt in range(2):
-            for model in MODELS:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-                try:
-                    res = requests.post(
-                        url, headers=request_headers, json=payload, timeout=45
-                    )
-                    if res.status_code in (429, 503):
-                        last_err = f"{res.status_code} on {model}"
-                        time.sleep(0.8)
-                        continue
-                    if not res.ok:
-                        last_err = f"{res.status_code} on {model}: {res.text[:180]}"
-                        continue
-                    data = res.json()
-                    parts = data["candidates"][0]["content"]["parts"]
-                    bot_reply = next(
-                        (p["text"].strip() for p in parts if "text" in p and p["text"].strip()),
-                        "",
-                    )
-                    if not bot_reply:
-                        last_err = f"Empty text response from {model}"
-                        continue
-                    reply_ts = current_timestamp()
-                    reply_date = current_date_iso()
-                    chat_history.append(
-                        {
-                            "role": "model",
-                            "parts": [{"text": bot_reply}],
-                            "timestamp": reply_ts,
-                            "date": reply_date,
-                        }
-                    )
-                    save_history(chat_history)
-                    finish_with_text(bot_reply, reply_ts)
-                    success = True
-                    break
-                except Exception as ex:
-                    last_err = ex
-            if success:
+        for model in MODELS:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                res = requests.post(
+                    url, headers=request_headers, json=payload, timeout=req_timeout
+                )
+                if res.status_code in (429, 503):
+                    last_err = f"{res.status_code} on {model}"
+                    time.sleep(0.3)
+                    continue
+                if not res.ok:
+                    last_err = f"{res.status_code} on {model}: {res.text[:180]}"
+                    continue
+                data = res.json()
+                parts = data["candidates"][0]["content"]["parts"]
+                bot_reply = next(
+                    (p["text"].strip() for p in parts if "text" in p and p["text"].strip()),
+                    "",
+                )
+                if not bot_reply:
+                    last_err = f"Empty text response from {model}"
+                    continue
+                reply_ts = current_timestamp()
+                reply_date = current_date_iso()
+                chat_history.append(
+                    {
+                        "role": "model",
+                        "parts": [{"text": bot_reply}],
+                        "timestamp": reply_ts,
+                        "date": reply_date,
+                    }
+                )
+                save_history(chat_history)
+                finish_with_text(bot_reply, reply_ts)
+                success = True
                 break
-            time.sleep(1.5)
+            except Exception as ex:
+                last_err = ex
 
         if not success:
             chat_history.pop()
