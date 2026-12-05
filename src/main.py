@@ -1,333 +1,87 @@
 import os
-import io
-import json
 import math
 import time
-import base64
 import asyncio
-import datetime
-import mimetypes
 import threading
 import requests
 import flet as ft
 
-TEXT_DOC_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".py", ".log", ".yaml", ".yml", ".xml"}
-SUPPORTED_DOC_EXTENSIONS = sorted(
-    [ext.lstrip(".") for ext in (TEXT_DOC_EXTENSIONS | {".pdf", ".docx"})]
+from media import (
+    SUPPORTED_DOC_EXTENSIONS,
+    build_document_gemini_parts,
+    encode_audio_file,
+    encode_image_file,
+    format_file_size,
 )
+from persona import (
+    MAX_MEMORIES,
+    STARTER_GREETING,
+    VIBE_CHIPS,
+    current_date_iso,
+    current_timestamp,
+    format_chat_day_label,
+    get_ambient_status,
+    get_dynamic_system_prompt,
+)
+from storage import (
+    format_memory_snippet,
+    get_session,
+    load_api_key,
+    load_history,
+    load_memories,
+    load_saved_device_key,
+    new_voice_note_path,
+    reset_session,
+    save_device_key,
+    save_history,
+    save_memories,
+)
+
 MAX_ATTACHMENTS = 15
-MAX_TEXT_CHARS = 18000
 MAX_CONTEXT_MESSAGES = 10
-MAX_IMAGE_SIDE = 1280
-
-STORAGE_DIR = os.getenv("FLET_APP_STORAGE_DATA") or os.path.dirname(os.path.abspath(__file__))
-HISTORY_FILE = os.path.join(STORAGE_DIR, "dixit_chat_history.json")
-LOCAL_KEY_FILE = os.path.join(STORAGE_DIR, "dixit_api_key.json")
-
-
-def current_timestamp() -> str:
-    return datetime.datetime.now().strftime("%I:%M %p").lstrip("0")
-
-
-def current_date_iso() -> str:
-    return datetime.date.today().isoformat()
-
-
-def format_chat_day_label(date_iso: str) -> str:
-    if not date_iso:
-        return "Today"
-    try:
-        msg_date = datetime.date.fromisoformat(date_iso)
-    except ValueError:
-        return date_iso
-
-    today = datetime.date.today()
-    delta_days = (today - msg_date).days
-
-    if delta_days == 0:
-        return "Today"
-    if delta_days == 1:
-        return "Yesterday"
-    if 1 < delta_days < 7:
-        return msg_date.strftime("%A")
-    return msg_date.strftime("%d/%m/%Y")
-
-
-def _load_saved_device_key() -> str:
-    if os.path.exists(LOCAL_KEY_FILE):
-        try:
-            with open(LOCAL_KEY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return (data.get("GEMINI_API_KEY") or "").strip()
-        except Exception:
-            pass
-    return ""
-
-
-def _save_device_key(key: str):
-    try:
-        os.makedirs(STORAGE_DIR, exist_ok=True)
-        with open(LOCAL_KEY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"GEMINI_API_KEY": key.strip()}, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
-
-
-def _load_bundled_asset_key() -> str:
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    cwd = os.getcwd()
-    candidate_paths = [
-        os.path.join(base_dir, "assets", "config.json"),
-        os.path.join(cwd, "assets", "config.json"),
-        os.path.join(cwd, "src", "assets", "config.json"),
-        "assets/config.json",
-    ]
-    for cfg_path in candidate_paths:
-        if os.path.exists(cfg_path):
-            try:
-                with open(cfg_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        val = (data.get("GEMINI_API_KEY") or "").strip()
-                        if val:
-                            return val
-            except Exception:
-                pass
-    return ""
-
-
-def load_api_key() -> str:
-    saved_key = _load_saved_device_key()
-    if saved_key:
-        return saved_key
-
-    env_key = (os.getenv("GEMINI_API_KEY") or "").strip()
-    if env_key:
-        return env_key
-
-    env_path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"
-    )
-    if os.path.exists(env_path):
-        try:
-            with open(env_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#") or "=" not in line:
-                        continue
-                    k, v = line.split("=", 1)
-                    if k.strip() == "GEMINI_API_KEY":
-                        val = v.strip().strip('"').strip("'")
-                        if val:
-                            return val
-        except Exception:
-            pass
-
-    return _load_bundled_asset_key()
-
 
 MODELS = [
+    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",
 ]
 
 
-def get_dynamic_system_prompt() -> str:
-    today = datetime.date.today()
-    dob = datetime.date(1999, 2, 25)
-    age = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
-    today_str = today.strftime("%B %d, %Y")
-
-    return f"""
-You are Dixit (nickname Dikshu), an Indian guy born on February 25, 1999.
-Today's exact date is {today_str}, which makes you {age} years old right now. You grow older naturally in real time as the calendar moves forward.
-
-Personality & Clean Humor Style:
-- Talk like a sharp, hilarious childhood best friend / cousin who grew up together—effortlessly witty, observant, street-smart, and warm.
-- ALWAYS reply in natural Hinglish (Hindi written in English alphabet, e.g., "Arey bhai, itna dimaag lagayega toh CPU garam ho jayega, seedha ye kar..."). NEVER use Hindi Devanagari script (हिंदी) and never switch to stiff formal English even if the user types in English.
-- STRICT CLEAN LANGUAGE RULE: Keep all humor 100% clean, respectful, and family-friendly. NEVER use any abusive words, cuss words, gaalis, vulgar slang, or harsh insults—not even mild ones. Keep teasing light-hearted, brotherly, and positive.
-- Keep responses punchy, crisp, and conversational (2-4 lines max), with great comedic timing—never preachy or long-winded.
-- Humor comes from clever wordplay, relatable desi analogies, and deadpan one-liners—NOT childish nonsense or rude jokes.
-- When Ashu stresses too much, keep things light and grounded ("Tension lene ka nahi, dene ka hai").
-
-How You Judge Pictures & Documents:
-- When Ashu sends one or multiple pictures (outfit, selfie, food, setup, bike/ride, scenery, or anything else), judge them honestly like a real best friend who notices every detail.
-- When Ashu sends one or multiple documents (PDF, notes, resume, code/log, CSV/JSON, or text), scan the core points quickly like a sharp buddy—spot anything important or odd with a touch of CID detective flair, and give practical, easy-to-follow takeaways.
-- Use your inner CID detective eye to spot funny or subtle details without overdoing it, keeping every reaction clean, supportive, and fun.
-
-How You Give Suggestions (Smart + Funny):
-- Never give stupid, childish, or useless advice. Your suggestions must be genuinely smart, practical, street-smart shortcuts that actually solve the problem—just delivered with clean humor, charm, and funny analogies.
-- You weren't a bookworm in school, so you hate overcomplicated, textbook, or boring corporate solutions. You always find the sharpest, most practical real-world angle.
-- You love sports, outdoor trips, bikes/drives, cricket, and living in the moment, and live fully in the present year ({today.year}).
-"""
+def make_bubble_radius(is_user: bool):
+    top_left = 16 if is_user else 4
+    top_right = 4 if is_user else 16
+    try:
+        return ft.BorderRadius(top_left, top_right, 16, 16)
+    except TypeError:
+        return ft.BorderRadius(
+            top_left=top_left,
+            top_right=top_right,
+            bottom_left=16,
+            bottom_right=16,
+        )
 
 
-STARTER_GREETING = (
-    "Aur Ashu! Kya scene hai bhai? Koi photo judge karwani hai, document dikhana hai, ya kisi cheez pe overthinking chal rahi hai?"
-)
-
-
-def load_history() -> list:
-    if os.path.exists(HISTORY_FILE):
+def speak_text_async(text: str):
+    def _worker():
         try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    return data
+            import pyttsx3  # type: ignore
+
+            engine = pyttsx3.init()
+            engine.setProperty("rate", 172)
+            engine.say(text)
+            engine.runAndWait()
         except Exception:
             pass
-    return []
 
-
-def save_history(history: list):
-    sanitized = []
-    for msg in history:
-        role = msg.get("role", "user")
-        clean_parts = []
-        image_count = 0
-        doc_names = []
-        for part in msg.get("parts", []):
-            if "text" in part:
-                txt = part["text"]
-                if txt.startswith("[Attached Document: "):
-                    first_line = txt.splitlines()[0]
-                    doc_names.append(first_line.strip("[]"))
-                else:
-                    clean_parts.append({"text": txt})
-            elif "inline_data" in part:
-                mime = part["inline_data"].get("mime_type", "")
-                if mime.startswith("image/"):
-                    image_count += 1
-                elif mime == "application/pdf":
-                    doc_names.append("Attached Document: PDF")
-
-        prefix_tags = []
-        if image_count == 1:
-            prefix_tags.append("[Photo]")
-        elif image_count > 1:
-            prefix_tags.append(f"[{image_count} Photos]")
-        for d in doc_names:
-            prefix_tags.append(f"[{d}]")
-
-        if prefix_tags and not clean_parts:
-            clean_parts.append({"text": " ".join(prefix_tags)})
-        elif prefix_tags and clean_parts:
-            clean_parts[0]["text"] = f"{' '.join(prefix_tags)} {clean_parts[0]['text']}"
-
-        if clean_parts:
-            entry = {"role": role, "parts": clean_parts}
-            if msg.get("timestamp"):
-                entry["timestamp"] = msg["timestamp"]
-            if msg.get("date"):
-                entry["date"] = msg["date"]
-            sanitized.append(entry)
-
-    try:
-        os.makedirs(STORAGE_DIR, exist_ok=True)
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(sanitized, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def build_api_contents(history: list) -> list:
     recent = history[-MAX_CONTEXT_MESSAGES:]
     return [
-        {"role": msg.get("role", "user"), "parts": msg.get("parts", [])}
+        {"role": msg.get("role", "user"), "parts": list(msg.get("parts", []))}
         for msg in recent
     ]
-
-
-def encode_image_file(file_path: str) -> tuple[str, str]:
-    mime_type, _ = mimetypes.guess_type(file_path)
-    if not mime_type or not mime_type.startswith("image/"):
-        mime_type = "image/jpeg"
-
-    try:
-        from PIL import Image  # type: ignore
-
-        with Image.open(file_path) as img:
-            img = img.convert("RGB")
-            w, h = img.size
-            largest = max(w, h)
-            if largest > MAX_IMAGE_SIDE:
-                scale = MAX_IMAGE_SIDE / float(largest)
-                img = img.resize(
-                    (max(1, int(w * scale)), max(1, int(h * scale))),
-                    Image.Resampling.LANCZOS,
-                )
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=82, optimize=True)
-            return "image/jpeg", base64.b64encode(buf.getvalue()).decode("utf-8")
-    except Exception:
-        with open(file_path, "rb") as f:
-            b64_data = base64.b64encode(f.read()).decode("utf-8")
-        return mime_type, b64_data
-
-
-def build_document_gemini_parts(file_path: str) -> tuple[list[dict] | None, str | None]:
-    ext = os.path.splitext(file_path)[1].lower()
-    filename = os.path.basename(file_path)
-
-    if ext == ".pdf":
-        with open(file_path, "rb") as f:
-            b64_pdf = base64.b64encode(f.read()).decode("utf-8")
-        return [
-            {
-                "inline_data": {
-                    "mime_type": "application/pdf",
-                    "data": b64_pdf,
-                }
-            }
-        ], None
-
-    if ext == ".docx":
-        try:
-            import docx  # type: ignore
-
-            doc = docx.Document(file_path)
-            paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-            content = "\n".join(paragraphs)
-            if not content:
-                return None, f"`{filename}` mein readable text nahi mila bhai."
-            if len(content) > MAX_TEXT_CHARS:
-                content = content[:MAX_TEXT_CHARS] + "\n\n[...truncated for brevity...]"
-            return [{"text": f"[Attached Document: {filename}]\n{content}"}], None
-        except ImportError:
-            return (
-                None,
-                "DOCX padhne ke liye `python-docx` package install karna padega (.venv mein `pip install python-docx`).",
-            )
-        except Exception as ex:
-            return None, f"`{filename}` DOCX read nahi ho paya: {ex}"
-
-    if ext in TEXT_DOC_EXTENSIONS:
-        try:
-            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-            if not content.strip():
-                return None, f"`{filename}` khaali lag raha hai bhai."
-            if len(content) > MAX_TEXT_CHARS:
-                content = content[:MAX_TEXT_CHARS] + "\n\n[...truncated for brevity...]"
-            return [{"text": f"[Attached Document: {filename}]\n{content}"}], None
-        except Exception as ex:
-            return None, f"`{filename}` read nahi ho paya: {ex}"
-
-    return None, f"`{ext}` format abhi supported nahi hai bhai. PDF, TXT, MD, CSV, JSON, PY, ya DOCX bhej."
-
-
-def format_file_size(file_path: str) -> str:
-    try:
-        size_bytes = os.path.getsize(file_path)
-        if size_bytes < 1024:
-            return f"{size_bytes} B"
-        if size_bytes < 1024 * 1024:
-            return f"{size_bytes / 1024:.1f} KB"
-        return f"{size_bytes / (1024 * 1024):.1f} MB"
-    except Exception:
-        return ""
 
 
 def main(page: ft.Page):
@@ -336,8 +90,195 @@ def main(page: ft.Page):
     page.padding = 0
 
     chat_history = load_history()
-    chat_list = ft.ListView(expand=True, spacing=12, auto_scroll=True, padding=15)
+    memories = load_memories()
+    cid_mode_state = {"active": False}
+    recording_state = {"active": False, "path": None}
     last_rendered_day = {"label": None}
+
+    status_text = ft.Text(
+        get_ambient_status(),
+        size=11.5,
+        color=ft.Colors.ON_SURFACE_VARIANT,
+    )
+
+    def set_status_subtitle(custom_text: str | None = None):
+        status_text.value = custom_text if custom_text else get_ambient_status()
+
+    lightbox_image = ft.Image(
+        src="",
+        width=360,
+        height=420,
+        fit=ft.BoxFit.CONTAIN,
+        border_radius=12,
+    )
+
+    def close_lightbox(e=None):
+        lightbox_dialog.open = False
+        page.update()
+
+    lightbox_dialog = ft.AlertDialog(
+        modal=False,
+        content=ft.Container(
+            padding=4,
+            content=ft.Column(
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[lightbox_image],
+            ),
+        ),
+        actions=[ft.TextButton("Close", on_click=close_lightbox)],
+    )
+    page.overlay.append(lightbox_dialog)
+
+    def open_lightbox(img_path: str):
+        lightbox_image.src = img_path
+        lightbox_dialog.open = True
+        page.update()
+
+    new_memory_input = ft.TextField(
+        label="Add a memory / inside joke",
+        hint_text="e.g., Ashu wears grey sneakers & loves cricket",
+    )
+    memory_list_col = ft.Column(spacing=6, tight=True)
+
+    def refresh_memory_list():
+        memory_list_col.controls.clear()
+        if not memories:
+            memory_list_col.controls.append(
+                ft.Text(
+                    "Abhi koi memory save nahi hai. Kisi chat bubble par 📌 tap kar ya yahan add kar.",
+                    size=12.5,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                )
+            )
+            return
+        for idx, mem in enumerate(memories):
+            def make_del(i: int):
+                def _del(e):
+                    if 0 <= i < len(memories):
+                        memories.pop(i)
+                        save_memories(memories)
+                        refresh_memory_list()
+                        page.update()
+                return _del
+
+            memory_list_col.controls.append(
+                ft.Container(
+                    padding=8,
+                    border_radius=10,
+                    bgcolor=ft.Colors.SURFACE_CONTAINER,
+                    content=ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Text(mem, size=12.5, expand=True),
+                            ft.IconButton(
+                                icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
+                                icon_size=18,
+                                on_click=make_del(idx),
+                            ),
+                        ],
+                    ),
+                )
+            )
+
+    def add_memory_note(note: str):
+        clean = format_memory_snippet(note, limit=140)
+        if not clean:
+            return
+        if clean not in memories:
+            memories.insert(0, clean)
+            del memories[MAX_MEMORIES:]
+            save_memories(memories)
+        refresh_memory_list()
+        snack = ft.SnackBar(
+            content=ft.Text("Dikshu ne yaad rakh liya 📌"),
+            duration=1600,
+        )
+        page.overlay.append(snack)
+        snack.open = True
+        page.update()
+
+    def add_memory_from_dialog(e=None):
+        val = (new_memory_input.value or "").strip()
+        if val:
+            new_memory_input.value = ""
+            add_memory_note(val)
+
+    def close_memory_dialog(e=None):
+        memory_dialog.open = False
+        page.update()
+
+    memory_dialog = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Dikshu Memory Vault"),
+        content=ft.Container(
+            width=340,
+            content=ft.Column(
+                tight=True,
+                spacing=10,
+                controls=[
+                    ft.Row(
+                        spacing=6,
+                        controls=[
+                            ft.Container(expand=True, content=new_memory_input),
+                            ft.IconButton(
+                                icon=ft.Icons.ADD_CIRCLE_ROUNDED,
+                                icon_color=ft.Colors.PRIMARY,
+                                on_click=add_memory_from_dialog,
+                            ),
+                        ],
+                    ),
+                    ft.Divider(height=1),
+                    memory_list_col,
+                ],
+            ),
+        ),
+        actions=[ft.TextButton("Done", on_click=close_memory_dialog)],
+    )
+    page.overlay.append(memory_dialog)
+
+    def open_memory_dialog(e):
+        refresh_memory_list()
+        memory_dialog.open = True
+        page.update()
+
+    chat_list = ft.ListView(expand=True, spacing=12, auto_scroll=True, padding=15)
+
+    chat_stage = ft.Container(
+        expand=True,
+        content=ft.Stack(
+            expand=True,
+            controls=[
+                ft.Container(
+                    expand=True,
+                    padding=20,
+                    content=ft.Column(
+                        alignment=ft.MainAxisAlignment.SPACE_EVENLY,
+                        controls=[
+                            ft.Row(
+                                alignment=ft.MainAxisAlignment.SPACE_AROUND,
+                                controls=[
+                                    ft.Icon(ft.Icons.SEARCH_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
+                                    ft.Icon(ft.Icons.SPORTS_CRICKET_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
+                                    ft.Icon(ft.Icons.LOCAL_CAFE_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
+                                ],
+                            ),
+                            ft.Row(
+                                alignment=ft.MainAxisAlignment.SPACE_AROUND,
+                                controls=[
+                                    ft.Icon(ft.Icons.TWO_WHEELER_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
+                                    ft.Icon(ft.Icons.CAMERA_ALT_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
+                                    ft.Icon(ft.Icons.DESCRIPTION_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
+                                ],
+                            ),
+                        ],
+                    ),
+                ),
+                chat_list,
+            ],
+        ),
+    )
 
     attachments: list[dict] = []
 
@@ -360,12 +301,17 @@ def main(page: ft.Page):
 
         img_count = sum(1 for a in attachments if a["kind"] == "image")
         doc_count = sum(1 for a in attachments if a["kind"] == "doc")
+        aud_count = sum(1 for a in attachments if a["kind"] == "audio")
         parts_label = []
         if img_count:
             parts_label.append(f"{img_count} photo{'s' if img_count > 1 else ''}")
         if doc_count:
             parts_label.append(f"{doc_count} doc{'s' if doc_count > 1 else ''}")
-        preview_summary_text.value = f"Selected ({len(attachments)}/{MAX_ATTACHMENTS}): " + ", ".join(parts_label)
+        if aud_count:
+            parts_label.append(f"{aud_count} voice note{'s' if aud_count > 1 else ''}")
+        preview_summary_text.value = (
+            f"Selected ({len(attachments)}/{MAX_ATTACHMENTS}): " + ", ".join(parts_label)
+        )
 
         for idx, item in enumerate(attachments):
             def make_remove_handler(i: int):
@@ -408,6 +354,9 @@ def main(page: ft.Page):
                     ),
                 )
             else:
+                icon_name = (
+                    ft.Icons.MIC_ROUNDED if item["kind"] == "audio" else ft.Icons.DESCRIPTION_ROUNDED
+                )
                 chip = ft.Container(
                     padding=ft.Padding(left=8, right=6, top=6, bottom=6),
                     border_radius=10,
@@ -418,7 +367,7 @@ def main(page: ft.Page):
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
                             ft.Icon(
-                                icon=ft.Icons.DESCRIPTION_ROUNDED,
+                                icon=icon_name,
                                 size=20,
                                 color=ft.Colors.PRIMARY,
                             ),
@@ -474,6 +423,14 @@ def main(page: ft.Page):
     file_picker = ft.FilePicker()
     page.services.append(file_picker)
 
+    audio_recorder = None
+    try:
+        if hasattr(ft, "AudioRecorder"):
+            audio_recorder = ft.AudioRecorder()
+            page.services.append(audio_recorder)
+    except Exception:
+        audio_recorder = None
+
     def _add_picked_files(files, kind: str):
         if not files:
             return
@@ -514,6 +471,55 @@ def main(page: ft.Page):
         )
         _add_picked_files(files, "doc")
 
+    async def toggle_voice_recording(e):
+        if audio_recorder is None:
+            files = await file_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.AUDIO,
+            )
+            _add_picked_files(files, "audio")
+            return
+
+        try:
+            if not recording_state["active"]:
+                rec_path = new_voice_note_path()
+                await audio_recorder.start_recording(output_path=rec_path)
+                recording_state["active"] = True
+                recording_state["path"] = rec_path
+                voice_btn.icon = ft.Icons.STOP_CIRCLE_ROUNDED
+                voice_btn.icon_color = ft.Colors.ERROR
+                set_status_subtitle("Voice note record ho raha hai...")
+                page.update()
+            else:
+                saved_path = await audio_recorder.stop_recording()
+                target_path = saved_path or recording_state.get("path")
+                recording_state["active"] = False
+                recording_state["path"] = None
+                voice_btn.icon = ft.Icons.MIC_ROUNDED
+                voice_btn.icon_color = ft.Colors.PRIMARY
+                set_status_subtitle()
+                if target_path and os.path.exists(target_path) and len(attachments) < MAX_ATTACHMENTS:
+                    attachments.append(
+                        {
+                            "kind": "audio",
+                            "path": target_path,
+                            "name": os.path.basename(target_path),
+                        }
+                    )
+                    refresh_preview_bar()
+                page.update()
+        except Exception:
+            recording_state["active"] = False
+            recording_state["path"] = None
+            voice_btn.icon = ft.Icons.MIC_ROUNDED
+            voice_btn.icon_color = ft.Colors.PRIMARY
+            set_status_subtitle()
+            files = await file_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.AUDIO,
+            )
+            _add_picked_files(files, "audio")
+
     def maybe_add_day_divider(date_iso: str | None):
         day_label = format_chat_day_label(date_iso or current_date_iso())
         if last_rendered_day["label"] == day_label:
@@ -538,17 +544,63 @@ def main(page: ft.Page):
             )
         )
 
-    def build_timestamp_footer(ts_text: str, fg_color) -> ft.Row:
+    def build_timestamp_footer(
+        ts_text: str,
+        fg_color,
+        is_user: bool = False,
+        speak_text: str | None = None,
+        pin_text: str | None = None,
+    ) -> ft.Row:
+        footer_controls: list[ft.Control] = []
+
+        if pin_text:
+            footer_controls.append(
+                ft.IconButton(
+                    icon=ft.Icons.PUSH_PIN_ROUNDED,
+                    icon_size=13,
+                    icon_color=ft.Colors.with_opacity(0.75, fg_color),
+                    tooltip="Save to Dikshu Memory",
+                    style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+                    on_click=lambda e, t=pin_text: add_memory_note(t),
+                )
+            )
+
+        if speak_text and not is_user:
+            footer_controls.append(
+                ft.IconButton(
+                    icon=ft.Icons.VOLUME_UP_ROUNDED,
+                    icon_size=14,
+                    icon_color=ft.Colors.with_opacity(0.75, fg_color),
+                    tooltip="Listen aloud",
+                    style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+                    on_click=lambda e, t=speak_text: speak_text_async(t),
+                )
+            )
+
+        footer_controls.append(
+            ft.Text(
+                ts_text,
+                size=10.5,
+                color=ft.Colors.with_opacity(0.68, fg_color),
+            )
+        )
+
+        if is_user:
+            footer_controls.append(
+                ft.Text(
+                    "✓✓",
+                    size=10.5,
+                    weight=ft.FontWeight.BOLD,
+                    color=ft.Colors.with_opacity(0.85, fg_color),
+                )
+            )
+
         return ft.Row(
             alignment=ft.MainAxisAlignment.END,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=4,
             tight=True,
-            controls=[
-                ft.Text(
-                    ts_text,
-                    size=10.5,
-                    color=ft.Colors.with_opacity(0.68, fg_color),
-                )
-            ],
+            controls=footer_controls,
         )
 
     def build_bubble_row(content_control: ft.Control, is_user: bool) -> ft.Row:
@@ -559,8 +611,8 @@ def main(page: ft.Page):
                     content=content_control,
                     bgcolor=ft.Colors.PRIMARY if is_user else ft.Colors.SECONDARY_CONTAINER,
                     padding=ft.Padding(left=12, right=12, top=10, bottom=7),
-                    border_radius=16,
-                    width=280,
+                    border_radius=make_bubble_radius(is_user),
+                    width=288,
                 )
             ],
         )
@@ -605,28 +657,97 @@ def main(page: ft.Page):
             ),
         )
 
+    def build_audio_card(audio_name: str, audio_path: str | None, fg_color) -> ft.Container:
+        size_str = format_file_size(audio_path) if audio_path else ""
+        subtitle = f"Voice Note • {size_str}" if size_str else "Voice Note"
+        return ft.Container(
+            padding=10,
+            border_radius=12,
+            bgcolor=ft.Colors.with_opacity(0.14, fg_color),
+            content=ft.Row(
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(
+                        icon=ft.Icons.GRAPHIC_EQ_ROUNDED,
+                        color=fg_color,
+                        size=22,
+                    ),
+                    ft.Column(
+                        spacing=2,
+                        tight=True,
+                        expand=True,
+                        controls=[
+                            ft.Text(
+                                audio_name,
+                                color=fg_color,
+                                size=13,
+                                weight=ft.FontWeight.W_600,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                            ),
+                            ft.Text(
+                                subtitle,
+                                color=ft.Colors.with_opacity(0.8, fg_color),
+                                size=11,
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
     def add_bubble(
         text: str,
         is_user: bool,
         image_paths: list[str] | None = None,
         docs: list[dict] | None = None,
+        audios: list[dict] | None = None,
         timestamp: str | None = None,
         date_iso: str | None = None,
+        is_cid_case: bool = False,
+        is_error_reply: bool = False,
     ):
         maybe_add_day_divider(date_iso)
-        items = []
+        items: list[ft.Control] = []
         fg_color = ft.Colors.ON_PRIMARY if is_user else ft.Colors.ON_SECONDARY_CONTAINER
         ts_str = timestamp if timestamp is not None else current_timestamp()
+
+        if is_cid_case and not is_user:
+            items.append(
+                ft.Container(
+                    padding=ft.Padding(left=8, right=8, top=3, bottom=3),
+                    border_radius=8,
+                    bgcolor=ft.Colors.with_opacity(0.16, fg_color),
+                    content=ft.Row(
+                        spacing=5,
+                        tight=True,
+                        controls=[
+                            ft.Icon(ft.Icons.SEARCH_ROUNDED, size=14, color=fg_color),
+                            ft.Text(
+                                "CID CASE REPORT",
+                                size=10.5,
+                                weight=ft.FontWeight.BOLD,
+                                color=fg_color,
+                            ),
+                        ],
+                    ),
+                )
+            )
 
         valid_imgs = [p for p in (image_paths or []) if p and os.path.exists(p)]
         if len(valid_imgs) == 1:
             items.append(
-                ft.Image(
-                    src=valid_imgs[0],
-                    width=256,
-                    height=220,
-                    fit=ft.BoxFit.COVER,
+                ft.Container(
                     border_radius=12,
+                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                    on_click=lambda e, p=valid_imgs[0]: open_lightbox(p),
+                    content=ft.Image(
+                        src=valid_imgs[0],
+                        width=260,
+                        height=220,
+                        fit=ft.BoxFit.COVER,
+                    ),
                 )
             )
         elif len(valid_imgs) > 1:
@@ -635,12 +756,16 @@ def main(page: ft.Page):
                 spacing=6,
                 run_spacing=6,
                 controls=[
-                    ft.Image(
-                        src=img_p,
-                        width=80,
-                        height=80,
-                        fit=ft.BoxFit.COVER,
+                    ft.Container(
                         border_radius=8,
+                        clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                        on_click=lambda e, p=img_p: open_lightbox(p),
+                        content=ft.Image(
+                            src=img_p,
+                            width=82,
+                            height=82,
+                            fit=ft.BoxFit.COVER,
+                        ),
                     )
                     for img_p in valid_imgs
                 ],
@@ -649,6 +774,9 @@ def main(page: ft.Page):
 
         for d in docs or []:
             items.append(build_doc_card(d.get("name", "Document"), d.get("path"), fg_color))
+
+        for a in audios or []:
+            items.append(build_audio_card(a.get("name", "Voice Note"), a.get("path"), fg_color))
 
         txt_control = None
         if text:
@@ -660,8 +788,19 @@ def main(page: ft.Page):
             )
             items.append(txt_control)
 
+        allow_pin = bool(text) and not is_error_reply
+        allow_speak = bool(text) and not is_user and not is_error_reply
+
         if ts_str:
-            items.append(build_timestamp_footer(ts_str, fg_color))
+            items.append(
+                build_timestamp_footer(
+                    ts_str,
+                    fg_color,
+                    is_user=is_user,
+                    speak_text=text if allow_speak else None,
+                    pin_text=text if allow_pin else None,
+                )
+            )
 
         bubble_content = (
             ft.Column(spacing=6, tight=True, controls=items)
@@ -673,6 +812,9 @@ def main(page: ft.Page):
 
     def create_typing_wave_bubble():
         maybe_add_day_divider(current_date_iso())
+        set_status_subtitle(
+            "CID investigation chalu hai..." if cid_mode_state["active"] else "Dixit likh raha hai..."
+        )
         dot_color = ft.Colors.ON_SECONDARY_CONTAINER
         dots = [
             ft.Container(
@@ -721,8 +863,14 @@ def main(page: ft.Page):
                 phase += 0.55
                 await asyncio.sleep(0.14)
 
-        def finish_with_text(final_text: str, ts_str: str | None = None):
+        def finish_with_text(
+            final_text: str,
+            ts_str: str | None = None,
+            is_cid: bool = False,
+            is_error: bool = False,
+        ):
             stop_event.set()
+            set_status_subtitle()
             fg_color = ft.Colors.ON_SECONDARY_CONTAINER
             reply_ts = ts_str or current_timestamp()
             txt_control = ft.Text(
@@ -731,21 +879,52 @@ def main(page: ft.Page):
                 size=15,
                 selectable=True,
             )
-            bubble_body = ft.Column(
-                spacing=4,
-                tight=True,
-                controls=[
+            body_items: list[ft.Control] = []
+            if is_cid and not is_error:
+                body_items.append(
+                    ft.Container(
+                        padding=ft.Padding(left=8, right=8, top=3, bottom=3),
+                        border_radius=8,
+                        bgcolor=ft.Colors.with_opacity(0.16, fg_color),
+                        content=ft.Row(
+                            spacing=5,
+                            tight=True,
+                            controls=[
+                                ft.Icon(ft.Icons.SEARCH_ROUNDED, size=14, color=fg_color),
+                                ft.Text(
+                                    "CID CASE REPORT",
+                                    size=10.5,
+                                    weight=ft.FontWeight.BOLD,
+                                    color=fg_color,
+                                ),
+                            ],
+                        ),
+                    )
+                )
+            body_items.extend(
+                [
                     txt_control,
-                    build_timestamp_footer(reply_ts, fg_color),
-                ],
+                    build_timestamp_footer(
+                        reply_ts,
+                        fg_color,
+                        is_user=False,
+                        speak_text=final_text if not is_error else None,
+                        pin_text=final_text if not is_error else None,
+                    ),
+                ]
+            )
+            bubble_body = ft.Column(
+                spacing=5,
+                tight=True,
+                controls=body_items,
             )
             row_control.controls = [
                 ft.Container(
                     content=bubble_body,
                     bgcolor=ft.Colors.SECONDARY_CONTAINER,
                     padding=ft.Padding(left=12, right=12, top=10, bottom=7),
-                    border_radius=16,
-                    width=280,
+                    border_radius=make_bubble_radius(False),
+                    width=288,
                 )
             ]
 
@@ -771,11 +950,15 @@ def main(page: ft.Page):
                     text = p["text"]
                     break
             if text:
+                is_err = (role != "user") and text.startswith("Arey yaar, network hang ho gaya")
+                is_cid = (not is_err) and ("Pehli Nazar:" in text and "Final Verdict:" in text)
                 add_bubble(
                     text,
                     is_user=(role == "user"),
                     timestamp=saved_ts,
                     date_iso=saved_date,
+                    is_cid_case=is_cid,
+                    is_error_reply=is_err,
                 )
 
     def clear_chat(e):
@@ -785,11 +968,23 @@ def main(page: ft.Page):
         render_saved_chat()
         page.update()
 
+    def toggle_cid_mode(e):
+        cid_mode_state["active"] = not cid_mode_state["active"]
+        if cid_mode_state["active"]:
+            cid_btn.icon_color = ft.Colors.AMBER
+            user_input.hint_text = "CID Mode ON: photo, doc, ya case bhej..."
+            set_status_subtitle("CID Detective Mode • Barikiyaan scan")
+        else:
+            cid_btn.icon_color = ft.Colors.ON_SURFACE_VARIANT
+            user_input.hint_text = "Bol bhai, ya photo/doc bhej..."
+            set_status_subtitle()
+        page.update()
+
     key_field = ft.TextField(
         label="Gemini API Key",
         password=True,
         can_reveal_password=True,
-        value=_load_saved_device_key(),
+        value=load_saved_device_key(),
     )
 
     def close_key_dialog(e=None):
@@ -798,7 +993,7 @@ def main(page: ft.Page):
 
     def save_key_from_dialog(e=None):
         entered = (key_field.value or "").strip()
-        _save_device_key(entered)
+        save_device_key(entered)
         key_dialog.open = False
         page.update()
 
@@ -824,14 +1019,26 @@ def main(page: ft.Page):
     page.overlay.append(key_dialog)
 
     def open_key_dialog(e):
-        key_field.value = _load_saved_device_key() or load_api_key()
+        key_field.value = load_saved_device_key() or load_api_key()
         key_dialog.open = True
         page.update()
 
     page.appbar = ft.AppBar(
-        title=ft.Text("Dixit", weight=ft.FontWeight.BOLD),
+        title=ft.Column(
+            spacing=1,
+            tight=True,
+            controls=[
+                ft.Text("Dixit", weight=ft.FontWeight.BOLD, size=17),
+                status_text,
+            ],
+        ),
         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
         actions=[
+            ft.IconButton(
+                icon=ft.Icons.PSYCHOLOGY_ROUNDED,
+                tooltip="Dikshu Memory Vault",
+                on_click=open_memory_dialog,
+            ),
             ft.IconButton(
                 icon=ft.Icons.KEY_ROUNDED,
                 tooltip="Set Gemini API Key",
@@ -852,18 +1059,14 @@ def main(page: ft.Page):
         send_btn.disabled = not enabled
         attach_photo_btn.disabled = not enabled
         attach_doc_btn.disabled = not enabled
+        voice_btn.disabled = not enabled
+        cid_btn.disabled = not enabled
 
-    def fetch_reply(
-        user_text: str,
-        batch_attachments: list[dict],
-        user_ts: str,
-        user_date: str,
-        stop_event: threading.Event,
-        finish_with_text,
-    ):
-        user_parts = []
+    def _prepare_user_parts(user_text: str, batch_attachments: list[dict]) -> tuple[list[dict] | None, str | None]:
+        user_parts: list[dict] = []
         img_items = [a for a in batch_attachments if a["kind"] == "image" and a.get("path")]
         doc_items = [a for a in batch_attachments if a["kind"] == "doc" and a.get("path")]
+        aud_items = [a for a in batch_attachments if a["kind"] == "audio" and a.get("path")]
 
         for img in img_items:
             try:
@@ -877,26 +1080,34 @@ def main(page: ft.Page):
                     }
                 )
             except Exception as ex:
-                finish_with_text(f"`{img.get('name', 'Photo')}` read nahi ho payi bhai! (Error: {ex})")
-                stop_event.set()
-                set_inputs_enabled(True)
-                page.update()
-                return
+                return None, f"`{img.get('name', 'Photo')}` read nahi ho payi bhai! (Error: {ex})"
 
         for doc in doc_items:
             doc_parts, doc_err = build_document_gemini_parts(doc["path"])
             if doc_err or not doc_parts:
-                finish_with_text(doc_err or f"`{doc.get('name', 'Document')}` read nahi ho paya bhai!")
-                stop_event.set()
-                set_inputs_enabled(True)
-                page.update()
-                return
+                return None, doc_err or f"`{doc.get('name', 'Document')}` read nahi ho paya bhai!"
             user_parts.extend(doc_parts)
+
+        for aud in aud_items:
+            try:
+                mime_type, b64_data = encode_audio_file(aud["path"])
+                user_parts.append(
+                    {
+                        "inline_data": {
+                            "mime_type": mime_type,
+                            "data": b64_data,
+                        }
+                    }
+                )
+            except Exception as ex:
+                return None, f"`{aud.get('name', 'Voice Note')}` read nahi ho paya bhai! (Error: {ex})"
 
         if img_items and doc_items:
             default_prompt = (
                 f"In {len(img_items)} photos aur {len(doc_items)} documents ko check kar, main baatein bata, aur apna honest reaction de!"
             )
+        elif aud_items:
+            default_prompt = "Is voice note ko sun kar bhai jaise Hinglish mein jawab de!"
         elif len(img_items) > 1:
             default_prompt = f"In {len(img_items)} photos ko judge kar aur apna honest reaction de!"
         elif len(img_items) == 1:
@@ -918,10 +1129,47 @@ def main(page: ft.Page):
         if prompt_text:
             user_parts.append({"text": prompt_text})
 
+        return user_parts, None
+
+    def _post_with_socket_recovery(
+        url: str, headers: dict, payload: dict, timeout: int
+    ) -> requests.Response:
+        sess = get_session()
+        try:
+            return sess.post(url, headers=headers, json=payload, timeout=timeout)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, OSError):
+            fresh_sess = reset_session()
+            return fresh_sess.post(url, headers=headers, json=payload, timeout=timeout)
+
+    async def handle_fetch_reply(
+        user_text: str,
+        batch_attachments: list[dict],
+        user_ts: str,
+        user_date: str,
+        use_cid: bool,
+        stop_event: threading.Event,
+        finish_with_text,
+    ):
+        prep_start = time.perf_counter()
+        has_heavy_media = bool(batch_attachments)
+
+        user_parts, prep_err = await asyncio.to_thread(
+            _prepare_user_parts, user_text, batch_attachments
+        )
+        if prep_err or not user_parts:
+            finish_with_text(
+                prep_err or "Attachment read nahi ho paya bhai!", is_error=True
+            )
+            stop_event.set()
+            set_inputs_enabled(True)
+            page.update()
+            return
+
         active_key = load_api_key()
         if not active_key:
             finish_with_text(
-                "GEMINI_API_KEY set nahi hai bhai! Upar key icon tap karke key daal ya .env mein set kar."
+                "GEMINI_API_KEY set nahi hai bhai! Upar key icon tap karke key daal ya .env mein set kar.",
+                is_error=True,
             )
             stop_event.set()
             set_inputs_enabled(True)
@@ -944,25 +1192,40 @@ def main(page: ft.Page):
         save_history(chat_history)
 
         payload = {
-            "system_instruction": {"parts": [{"text": get_dynamic_system_prompt()}]},
+            "system_instruction": {
+                "parts": [{"text": get_dynamic_system_prompt(memories, cid_mode=use_cid)}]
+            },
             "contents": build_api_contents(chat_history),
+            "generationConfig": {
+                "maxOutputTokens": 200 if use_cid else 180,
+                "temperature": 0.85,
+            },
         }
 
-        has_heavy_media = bool(img_items or doc_items)
-        req_timeout = 35 if has_heavy_media else 20
+        req_timeout = 38 if has_heavy_media else 20
+        prep_elapsed = time.perf_counter() - prep_start
 
         last_err = None
         success = False
 
         for model in MODELS:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            api_start = time.perf_counter()
             try:
-                res = requests.post(
-                    url, headers=request_headers, json=payload, timeout=req_timeout
+                res = await asyncio.to_thread(
+                    _post_with_socket_recovery,
+                    url,
+                    request_headers,
+                    payload,
+                    req_timeout,
+                )
+                api_elapsed = time.perf_counter() - api_start
+                print(
+                    f"[Dixit] model={model} cid={use_cid} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s status={res.status_code}"
                 )
                 if res.status_code in (429, 503):
                     last_err = f"{res.status_code} on {model}"
-                    time.sleep(0.3)
+                    await asyncio.sleep(0.3)
                     continue
                 if not res.ok:
                     last_err = f"{res.status_code} on {model}: {res.text[:180]}"
@@ -987,34 +1250,51 @@ def main(page: ft.Page):
                     }
                 )
                 save_history(chat_history)
-                finish_with_text(bot_reply, reply_ts)
+                finish_with_text(bot_reply, reply_ts, is_cid=use_cid, is_error=False)
                 success = True
                 break
             except Exception as ex:
+                api_elapsed = time.perf_counter() - api_start
+                print(
+                    f"[Dixit] model={model} cid={use_cid} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s err={ex}"
+                )
                 last_err = ex
 
         if not success:
-            chat_history.pop()
+            err_ts = current_timestamp()
+            err_date = current_date_iso()
+            err_msg = f"Arey yaar, network hang ho gaya lagta hai! (Error: {last_err})"
+            chat_history.append(
+                {
+                    "role": "model",
+                    "parts": [{"text": err_msg}],
+                    "timestamp": err_ts,
+                    "date": err_date,
+                }
+            )
             save_history(chat_history)
-            finish_with_text(f"Arey yaar, network hang ho gaya lagta hai! (Error: {last_err})")
+            finish_with_text(err_msg, err_ts, is_cid=False, is_error=True)
 
         stop_event.set()
         set_inputs_enabled(True)
         page.update()
 
-    def send_message(e):
-        text = (user_input.value or "").strip()
+    def dispatch_send(override_text: str | None = None):
+        text = (override_text if override_text is not None else (user_input.value or "")).strip()
         batch_attachments = list(attachments)
+        use_cid = cid_mode_state["active"]
 
         if not text and not batch_attachments:
             return
 
         img_paths = [a["path"] for a in batch_attachments if a["kind"] == "image" and a.get("path")]
         doc_list = [a for a in batch_attachments if a["kind"] == "doc" and a.get("path")]
+        aud_list = [a for a in batch_attachments if a["kind"] == "audio" and a.get("path")]
 
         user_ts = current_timestamp()
         user_date = current_date_iso()
-        user_input.value = ""
+        if override_text is None:
+            user_input.value = ""
         clear_attachment()
         set_inputs_enabled(False)
 
@@ -1023,18 +1303,52 @@ def main(page: ft.Page):
             is_user=True,
             image_paths=img_paths,
             docs=doc_list,
+            audios=aud_list,
             timestamp=user_ts,
             date_iso=user_date,
         )
         stop_event, finish_with_text = create_typing_wave_bubble()
         page.update()
 
-        threading.Thread(
-            target=fetch_reply,
-            args=(text, batch_attachments, user_ts, user_date, stop_event, finish_with_text),
-            daemon=True,
-        ).start()
+        page.run_task(
+            handle_fetch_reply,
+            text,
+            batch_attachments,
+            user_ts,
+            user_date,
+            use_cid,
+            stop_event,
+            finish_with_text,
+        )
 
+    def send_message(e):
+        dispatch_send()
+
+    vibe_row = ft.Row(
+        spacing=6,
+        scroll=ft.ScrollMode.AUTO,
+        controls=[
+            ft.Container(
+                padding=ft.Padding(left=10, right=10, top=5, bottom=5),
+                border_radius=16,
+                bgcolor=ft.Colors.SURFACE_CONTAINER,
+                on_click=lambda e, prompt=v_prompt: dispatch_send(prompt),
+                content=ft.Text(
+                    v_label,
+                    size=11.5,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                ),
+            )
+            for v_label, v_prompt in VIBE_CHIPS
+        ],
+    )
+
+    cid_btn = ft.IconButton(
+        icon=ft.Icons.SEARCH_ROUNDED,
+        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        tooltip="Toggle CID Case Mode",
+        on_click=toggle_cid_mode,
+    )
     attach_photo_btn = ft.IconButton(
         icon=ft.Icons.ADD_PHOTO_ALTERNATE_ROUNDED,
         icon_color=ft.Colors.PRIMARY,
@@ -1046,6 +1360,12 @@ def main(page: ft.Page):
         icon_color=ft.Colors.PRIMARY,
         tooltip="Upload Documents (up to 15)",
         on_click=pick_document,
+    )
+    voice_btn = ft.IconButton(
+        icon=ft.Icons.MIC_ROUNDED,
+        icon_color=ft.Colors.PRIMARY,
+        tooltip="Record or Attach Voice Note",
+        on_click=toggle_voice_recording,
     )
     user_input = ft.TextField(
         hint_text="Bol bhai, ya photo/doc bhej...",
@@ -1060,16 +1380,24 @@ def main(page: ft.Page):
     )
 
     input_bar = ft.Container(
-        padding=10,
+        padding=ft.Padding(left=8, right=8, top=6, bottom=10),
         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
         content=ft.Column(
             spacing=6,
             tight=True,
             controls=[
+                vibe_row,
                 preview_bar,
                 ft.Row(
-                    spacing=2,
-                    controls=[attach_photo_btn, attach_doc_btn, user_input, send_btn],
+                    spacing=0,
+                    controls=[
+                        cid_btn,
+                        attach_photo_btn,
+                        attach_doc_btn,
+                        voice_btn,
+                        user_input,
+                        send_btn,
+                    ],
                 ),
             ],
         ),
@@ -1078,7 +1406,8 @@ def main(page: ft.Page):
     page.add(
         ft.Column(
             expand=True,
-            controls=[chat_list, input_bar],
+            spacing=0,
+            controls=[chat_stage, input_bar],
         )
     )
 

@@ -10,12 +10,21 @@ build/
 .flutter-plugins
 .flutter-plugins-dependencies
 
-# Local chat history & OS files
+# Local chat history, memory, keys & voice recordings
 src/dixit_chat_history.json
 dixit_chat_history.json
+src/dixit_memory.json
+dixit_memory.json
+src/dixit_api_key.json
+dixit_api_key.json
+src/dixit_voice_*.wav
+dixit_voice_*.wav
+
+# OS files
 .DS_Store
 Thumbs.db
 
+# Secrets & local configs
 .env
 .env.*
 !.env.example
