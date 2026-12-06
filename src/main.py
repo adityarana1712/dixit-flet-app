@@ -42,6 +42,7 @@ from storage import (
 
 MAX_ATTACHMENTS = 15
 MAX_CONTEXT_MESSAGES = 10
+MAX_BUBBLE_WIDTH = 310
 
 MODELS = [
     "gemini-3.5-flash-lite",
@@ -51,17 +52,49 @@ MODELS = [
 
 
 def make_bubble_radius(is_user: bool):
-    top_left = 16 if is_user else 4
-    top_right = 4 if is_user else 16
+    top_left = 18 if is_user else 5
+    top_right = 5 if is_user else 18
     try:
-        return ft.BorderRadius(top_left, top_right, 16, 16)
+        return ft.BorderRadius(top_left, top_right, 18, 18)
     except TypeError:
         return ft.BorderRadius(
             top_left=top_left,
             top_right=top_right,
-            bottom_left=16,
-            bottom_right=16,
+            bottom_left=18,
+            bottom_right=18,
         )
+
+
+def make_user_bubble_gradient():
+    try:
+        return ft.LinearGradient(
+            begin=ft.Alignment(-1.0, -1.0),
+            end=ft.Alignment(1.0, 1.0),
+            colors=["#1565C0", "#0B57D0", "#1E88E5"],
+        )
+    except Exception:
+        return None
+
+
+def make_rich_or_plain_text(content: str, color, size: float = 15.0, selectable: bool = True):
+    has_markdown_syntax = any(
+        token in content for token in ("**", "##", "- ", "* ", "`")
+    )
+    if has_markdown_syntax and hasattr(ft, "Markdown"):
+        try:
+            return ft.Markdown(
+                content,
+                selectable=selectable,
+                extension_set=getattr(ft.MarkdownExtensionSet, "GITHUB_WEB", None),
+            )
+        except Exception:
+            pass
+    return ft.Text(
+        content,
+        color=color,
+        size=size,
+        selectable=selectable,
+    )
 
 
 def speak_text_async(text: str):
@@ -96,11 +129,13 @@ def main(page: ft.Page):
     memories = load_memories()
     cid_mode_state = {"active": False}
     recording_state = {"active": False, "path": None}
+    drawer_state = {"open": False}
     last_rendered_day = {"label": None}
     last_request_cache: dict = {}
-
-    # Keep active ft.Audio references alive in page.services so Flet doesn't stop playback
     active_audio_players: list = []
+    attachments: list[dict] = []
+
+    user_gradient = make_user_bubble_gradient()
 
     def show_snack(msg: str, duration: int = 1800):
         snack = ft.SnackBar(content=ft.Text(msg), duration=duration)
@@ -112,10 +147,45 @@ def main(page: ft.Page):
         get_ambient_status(),
         size=11.5,
         color=ft.Colors.ON_SURFACE_VARIANT,
+        max_lines=1,
+        overflow=ft.TextOverflow.ELLIPSIS,
+    )
+    presence_dot = ft.Container(
+        width=9,
+        height=9,
+        border_radius=5,
+        bgcolor=ft.Colors.GREEN_400,
+    )
+    cid_badge = ft.Container(
+        visible=False,
+        padding=ft.Padding(left=7, right=7, top=2, bottom=2),
+        border_radius=10,
+        bgcolor=ft.Colors.with_opacity(0.2, ft.Colors.AMBER),
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.5, ft.Colors.AMBER)),
+        content=ft.Text(
+            "CID",
+            size=10,
+            weight=ft.FontWeight.BOLD,
+            color=ft.Colors.AMBER,
+        ),
     )
 
-    def set_status_subtitle(custom_text: str | None = None):
-        status_text.value = custom_text if custom_text else get_ambient_status()
+    def sync_header_state(custom_subtitle: str | None = None):
+        is_cid = cid_mode_state["active"]
+        cid_badge.visible = is_cid
+        if custom_subtitle:
+            status_text.value = custom_subtitle
+        elif is_cid:
+            status_text.value = "CID Detective Mode • Barikiyaan scan"
+        else:
+            status_text.value = get_ambient_status()
+
+        if recording_state["active"]:
+            presence_dot.bgcolor = ft.Colors.RED_400
+        elif is_cid:
+            presence_dot.bgcolor = ft.Colors.AMBER
+        else:
+            presence_dot.bgcolor = ft.Colors.GREEN_400
 
     # --- Lightbox for Images ---
     lightbox_image = ft.Image(
@@ -203,8 +273,9 @@ def main(page: ft.Page):
             memory_list_col.controls.append(
                 ft.Container(
                     padding=8,
-                    border_radius=10,
+                    border_radius=12,
                     bgcolor=ft.Colors.SURFACE_CONTAINER,
+                    border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
                     content=ft.Row(
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -341,46 +412,116 @@ def main(page: ft.Page):
         memory_dialog.open = True
         page.update()
 
-    # --- Chat List & Background ---
-    chat_list = ft.ListView(expand=True, spacing=12, auto_scroll=True, padding=15)
+    # --- Chat List, Hero Intro Card & Scroll-to-Bottom Pill ---
+    async def scroll_to_bottom(e=None):
+        try:
+            await chat_list.scroll_to(offset=-1, duration=240)
+        except Exception:
+            try:
+                chat_list.scroll_to(-1)
+            except Exception:
+                pass
+        scroll_down_btn.visible = False
+        page.update()
+
+    def on_chat_scroll(e):
+        try:
+            pixels = getattr(e, "pixels", None)
+            max_extent = getattr(e, "max_scroll_extent", None)
+            if pixels is not None and max_extent is not None:
+                far_up = (max_extent - pixels) > 140
+                if scroll_down_btn.visible != far_up:
+                    scroll_down_btn.visible = far_up
+                    page.update()
+        except Exception:
+            pass
+
+    chat_list = ft.ListView(
+        expand=True,
+        spacing=12,
+        auto_scroll=True,
+        padding=ft.Padding(left=14, right=14, top=14, bottom=18),
+        on_scroll=on_chat_scroll,
+    )
+
+    scroll_down_btn = ft.Container(
+        visible=False,
+        right=16,
+        bottom=14,
+        border_radius=20,
+        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.16, ft.Colors.OUTLINE)),
+        padding=8,
+        on_click=scroll_to_bottom,
+        content=ft.Icon(
+            ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED,
+            size=20,
+            color=ft.Colors.ON_SURFACE,
+        ),
+    )
+
+    hero_intro_card = ft.Container(
+        padding=14,
+        border_radius=18,
+        bgcolor=ft.Colors.with_opacity(0.75, ft.Colors.SURFACE_CONTAINER),
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)),
+        content=ft.Column(
+            spacing=10,
+            tight=True,
+            controls=[
+                ft.Row(
+                    spacing=10,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Container(
+                            width=42,
+                            height=42,
+                            border_radius=21,
+                            gradient=user_gradient,
+                            bgcolor=ft.Colors.PRIMARY,
+                            alignment=ft.Alignment(0, 0),
+                            content=ft.Text(
+                                "D",
+                                color=ft.Colors.WHITE,
+                                weight=ft.FontWeight.BOLD,
+                                size=18,
+                            ),
+                        ),
+                        ft.Column(
+                            spacing=1,
+                            tight=True,
+                            expand=True,
+                            controls=[
+                                ft.Text(
+                                    "Dikshu • Cousin & CID Buddy",
+                                    weight=ft.FontWeight.W_600,
+                                    size=14,
+                                ),
+                                ft.Text(
+                                    "Tap a vibe below or drop a photo, doc, or voice note.",
+                                    size=11.5,
+                                    color=ft.Colors.ON_SURFACE_VARIANT,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    )
 
     chat_stage = ft.Container(
         expand=True,
         content=ft.Stack(
             expand=True,
             controls=[
-                ft.Container(
-                    expand=True,
-                    padding=20,
-                    content=ft.Column(
-                        alignment=ft.MainAxisAlignment.SPACE_EVENLY,
-                        controls=[
-                            ft.Row(
-                                alignment=ft.MainAxisAlignment.SPACE_AROUND,
-                                controls=[
-                                    ft.Icon(ft.Icons.SEARCH_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
-                                    ft.Icon(ft.Icons.SPORTS_CRICKET_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
-                                    ft.Icon(ft.Icons.LOCAL_CAFE_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
-                                ],
-                            ),
-                            ft.Row(
-                                alignment=ft.MainAxisAlignment.SPACE_AROUND,
-                                controls=[
-                                    ft.Icon(ft.Icons.TWO_WHEELER_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
-                                    ft.Icon(ft.Icons.CAMERA_ALT_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
-                                    ft.Icon(ft.Icons.DESCRIPTION_ROUNDED, size=44, color=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)),
-                                ],
-                            ),
-                        ],
-                    ),
-                ),
                 chat_list,
+                scroll_down_btn,
             ],
         ),
     )
 
-    attachments: list[dict] = []
-
+    # --- Attachments, Drawer & Composer Controls ---
     preview_items_row = ft.Row(
         spacing=8,
         scroll=ft.ScrollMode.AUTO,
@@ -392,10 +533,52 @@ def main(page: ft.Page):
         weight=ft.FontWeight.W_500,
     )
 
+    vibe_row = ft.Row(
+        spacing=6,
+        scroll=ft.ScrollMode.AUTO,
+        controls=[],
+    )
+    plus_btn = ft.IconButton(
+        icon=ft.Icons.ADD_ROUNDED,
+        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        tooltip="More options & attachments",
+    )
+    user_input = ft.TextField(
+        hint_text="Message Dikshu...",
+        expand=True,
+        border=ft.OutlineInputBorder(border_radius=24),
+        content_padding=ft.Padding(left=14, right=14, top=10, bottom=10),
+    )
+    mic_inline_btn = ft.IconButton(
+        icon=ft.Icons.MIC_ROUNDED,
+        icon_color=ft.Colors.PRIMARY,
+        tooltip="Record or Attach Voice Note",
+    )
+    send_btn = ft.IconButton(
+        visible=False,
+        icon=ft.Icons.SEND_ROUNDED,
+        icon_color=ft.Colors.PRIMARY,
+        tooltip="Send message",
+    )
+    cid_drawer_btn = ft.IconButton(
+        icon=ft.Icons.SEARCH_ROUNDED,
+        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        tooltip="Toggle CID Case Mode",
+    )
+
+    def sync_composer_controls():
+        has_text = bool((user_input.value or "").strip())
+        has_att = bool(attachments)
+        show_send = has_text or has_att
+        send_btn.visible = show_send
+        mic_inline_btn.visible = not show_send
+        vibe_row.visible = (not has_text) and (len(chat_history) <= 2)
+
     def refresh_preview_bar():
         preview_items_row.controls.clear()
         if not attachments:
             preview_bar.visible = False
+            sync_composer_controls()
             return
 
         img_count = sum(1 for a in attachments if a["kind"] == "image")
@@ -425,7 +608,7 @@ def main(page: ft.Page):
                 chip = ft.Container(
                     width=62,
                     height=62,
-                    border_radius=10,
+                    border_radius=12,
                     clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
                     content=ft.Stack(
                         expand=True,
@@ -439,7 +622,7 @@ def main(page: ft.Page):
                             ft.Container(
                                 right=2,
                                 top=2,
-                                bgcolor=ft.Colors.with_opacity(0.65, ft.Colors.BLACK),
+                                bgcolor=ft.Colors.with_opacity(0.68, ft.Colors.BLACK),
                                 border_radius=10,
                                 padding=2,
                                 content=ft.Icon(
@@ -458,8 +641,9 @@ def main(page: ft.Page):
                 )
                 chip = ft.Container(
                     padding=ft.Padding(left=8, right=6, top=6, bottom=6),
-                    border_radius=10,
+                    border_radius=12,
                     bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+                    border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
                     content=ft.Row(
                         spacing=6,
                         tight=True,
@@ -488,6 +672,7 @@ def main(page: ft.Page):
             preview_items_row.controls.append(chip)
 
         preview_bar.visible = True
+        sync_composer_controls()
 
     def clear_attachment(e=None):
         attachments.clear()
@@ -498,7 +683,9 @@ def main(page: ft.Page):
     preview_bar = ft.Container(
         visible=False,
         padding=ft.Padding(left=12, right=8, top=6, bottom=6),
+        border_radius=14,
         bgcolor=ft.Colors.SURFACE_CONTAINER,
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
         content=ft.Column(
             spacing=6,
             tight=True,
@@ -555,7 +742,20 @@ def main(page: ft.Page):
             refresh_preview_bar()
             page.update()
 
+    def close_drawer_if_open():
+        if drawer_state["open"]:
+            drawer_state["open"] = False
+            attach_drawer.visible = False
+            plus_btn.icon = ft.Icons.ADD_ROUNDED
+
+    def toggle_attach_drawer(e=None):
+        drawer_state["open"] = not drawer_state["open"]
+        attach_drawer.visible = drawer_state["open"]
+        plus_btn.icon = ft.Icons.CLOSE_ROUNDED if drawer_state["open"] else ft.Icons.ADD_ROUNDED
+        page.update()
+
     async def pick_image(e):
+        close_drawer_if_open()
         files = await file_picker.pick_files(
             allow_multiple=True,
             file_type=ft.FilePickerFileType.IMAGE,
@@ -563,6 +763,7 @@ def main(page: ft.Page):
         _add_picked_files(files, "image")
 
     async def pick_document(e):
+        close_drawer_if_open()
         files = await file_picker.pick_files(
             allow_multiple=True,
             file_type=ft.FilePickerFileType.CUSTOM,
@@ -571,6 +772,7 @@ def main(page: ft.Page):
         _add_picked_files(files, "doc")
 
     async def toggle_voice_recording(e):
+        close_drawer_if_open()
         if audio_recorder is None:
             files = await file_picker.pick_files(
                 allow_multiple=False,
@@ -585,18 +787,18 @@ def main(page: ft.Page):
                 await audio_recorder.start_recording(output_path=rec_path)
                 recording_state["active"] = True
                 recording_state["path"] = rec_path
-                voice_btn.icon = ft.Icons.STOP_CIRCLE_ROUNDED
-                voice_btn.icon_color = ft.Colors.ERROR
-                set_status_subtitle("Voice note record ho raha hai...")
+                mic_inline_btn.icon = ft.Icons.STOP_CIRCLE_ROUNDED
+                mic_inline_btn.icon_color = ft.Colors.ERROR
+                sync_header_state("Voice note record ho raha hai...")
                 page.update()
             else:
                 saved_path = await audio_recorder.stop_recording()
                 target_path = saved_path or recording_state.get("path")
                 recording_state["active"] = False
                 recording_state["path"] = None
-                voice_btn.icon = ft.Icons.MIC_ROUNDED
-                voice_btn.icon_color = ft.Colors.PRIMARY
-                set_status_subtitle()
+                mic_inline_btn.icon = ft.Icons.MIC_ROUNDED
+                mic_inline_btn.icon_color = ft.Colors.PRIMARY
+                sync_header_state()
                 if (
                     target_path
                     and os.path.exists(target_path)
@@ -622,9 +824,9 @@ def main(page: ft.Page):
         except Exception:
             recording_state["active"] = False
             recording_state["path"] = None
-            voice_btn.icon = ft.Icons.MIC_ROUNDED
-            voice_btn.icon_color = ft.Colors.PRIMARY
-            set_status_subtitle()
+            mic_inline_btn.icon = ft.Icons.MIC_ROUNDED
+            mic_inline_btn.icon_color = ft.Colors.PRIMARY
+            sync_header_state()
             files = await file_picker.pick_files(
                 allow_multiple=False,
                 file_type=ft.FilePickerFileType.AUDIO,
@@ -644,9 +846,10 @@ def main(page: ft.Page):
                         padding=ft.Padding(left=12, right=12, top=4, bottom=4),
                         border_radius=12,
                         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+                        border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
                         content=ft.Text(
                             day_label,
-                            size=11.5,
+                            size=11,
                             weight=ft.FontWeight.W_500,
                             color=ft.Colors.ON_SURFACE_VARIANT,
                         ),
@@ -705,7 +908,7 @@ def main(page: ft.Page):
             ft.Text(
                 ts_text,
                 size=10.5,
-                color=ft.Colors.with_opacity(0.68, fg_color),
+                color=ft.Colors.with_opacity(0.7, fg_color),
             )
         )
 
@@ -715,7 +918,7 @@ def main(page: ft.Page):
                     "✓✓",
                     size=10.5,
                     weight=ft.FontWeight.BOLD,
-                    color=ft.Colors.with_opacity(0.85, fg_color),
+                    color=ft.Colors.with_opacity(0.9, fg_color),
                 )
             )
 
@@ -727,16 +930,36 @@ def main(page: ft.Page):
             controls=footer_controls,
         )
 
-    def build_bubble_row(content_control: ft.Control, is_user: bool) -> ft.Row:
+    def build_bubble_row(
+        content_control: ft.Control,
+        is_user: bool,
+        is_cid_case: bool = False,
+    ) -> ft.Row:
+        border_color = (
+            ft.Colors.with_opacity(0.55, ft.Colors.AMBER)
+            if (is_cid_case and not is_user)
+            else ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)
+        )
+        bubble_bg = (
+            ft.Colors.PRIMARY
+            if is_user
+            else (
+                ft.Colors.with_opacity(0.95, ft.Colors.SURFACE_CONTAINER_HIGHEST)
+                if is_cid_case
+                else ft.Colors.SECONDARY_CONTAINER
+            )
+        )
         return ft.Row(
             alignment=ft.MainAxisAlignment.END if is_user else ft.MainAxisAlignment.START,
             controls=[
                 ft.Container(
                     content=content_control,
-                    bgcolor=ft.Colors.PRIMARY if is_user else ft.Colors.SECONDARY_CONTAINER,
-                    padding=ft.Padding(left=12, right=12, top=10, bottom=7),
+                    bgcolor=None if (is_user and user_gradient) else bubble_bg,
+                    gradient=user_gradient if is_user else None,
+                    border=ft.Border.all(1, border_color),
+                    padding=ft.Padding(left=13, right=13, top=10, bottom=7),
                     border_radius=make_bubble_radius(is_user),
-                    width=288,
+                    width=MAX_BUBBLE_WIDTH,
                 )
             ],
         )
@@ -868,6 +1091,27 @@ def main(page: ft.Page):
             ),
         )
 
+    def build_cid_header_pill(fg_color) -> ft.Container:
+        return ft.Container(
+            padding=ft.Padding(left=8, right=8, top=3, bottom=3),
+            border_radius=8,
+            bgcolor=ft.Colors.with_opacity(0.18, ft.Colors.AMBER),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.45, ft.Colors.AMBER)),
+            content=ft.Row(
+                spacing=5,
+                tight=True,
+                controls=[
+                    ft.Icon(ft.Icons.SEARCH_ROUNDED, size=13, color=ft.Colors.AMBER),
+                    ft.Text(
+                        "CID CASE DOSSIER",
+                        size=10,
+                        weight=ft.FontWeight.BOLD,
+                        color=fg_color,
+                    ),
+                ],
+            ),
+        )
+
     def add_bubble(
         text: str,
         is_user: bool,
@@ -881,30 +1125,11 @@ def main(page: ft.Page):
     ):
         maybe_add_day_divider(date_iso)
         items: list[ft.Control] = []
-        fg_color = ft.Colors.ON_PRIMARY if is_user else ft.Colors.ON_SECONDARY_CONTAINER
+        fg_color = ft.Colors.WHITE if is_user else ft.Colors.ON_SECONDARY_CONTAINER
         ts_str = timestamp if timestamp is not None else current_timestamp()
 
         if is_cid_case and not is_user:
-            items.append(
-                ft.Container(
-                    padding=ft.Padding(left=8, right=8, top=3, bottom=3),
-                    border_radius=8,
-                    bgcolor=ft.Colors.with_opacity(0.16, fg_color),
-                    content=ft.Row(
-                        spacing=5,
-                        tight=True,
-                        controls=[
-                            ft.Icon(ft.Icons.SEARCH_ROUNDED, size=14, color=fg_color),
-                            ft.Text(
-                                "CID CASE REPORT",
-                                size=10.5,
-                                weight=ft.FontWeight.BOLD,
-                                color=fg_color,
-                            ),
-                        ],
-                    ),
-                )
-            )
+            items.append(build_cid_header_pill(fg_color))
 
         valid_imgs = [p for p in (image_paths or []) if p and os.path.exists(p)]
         if len(valid_imgs) == 1:
@@ -915,8 +1140,8 @@ def main(page: ft.Page):
                     on_click=lambda e, p=valid_imgs[0]: open_lightbox(p),
                     content=ft.Image(
                         src=valid_imgs[0],
-                        width=260,
-                        height=220,
+                        width=250,
+                        height=210,
                         fit=ft.BoxFit.COVER,
                     ),
                 )
@@ -933,8 +1158,8 @@ def main(page: ft.Page):
                         on_click=lambda e, p=img_p: open_lightbox(p),
                         content=ft.Image(
                             src=img_p,
-                            width=82,
-                            height=82,
+                            width=80,
+                            height=80,
                             fit=ft.BoxFit.COVER,
                         ),
                     )
@@ -951,12 +1176,15 @@ def main(page: ft.Page):
 
         txt_control = None
         if text:
-            txt_control = ft.Text(
-                text,
-                color=fg_color,
-                size=15,
-                selectable=True,
-            )
+            if is_user or is_error_reply:
+                txt_control = ft.Text(
+                    text,
+                    color=fg_color,
+                    size=15,
+                    selectable=True,
+                )
+            else:
+                txt_control = make_rich_or_plain_text(text, fg_color, size=15.0)
             items.append(txt_control)
 
         allow_pin = bool(text) and not is_error_reply
@@ -978,20 +1206,22 @@ def main(page: ft.Page):
             if len(items) > 1
             else items[0]
         )
-        chat_list.controls.append(build_bubble_row(bubble_content, is_user))
+        chat_list.controls.append(
+            build_bubble_row(bubble_content, is_user, is_cid_case=is_cid_case)
+        )
         return txt_control
 
     def create_typing_wave_bubble():
         maybe_add_day_divider(current_date_iso())
-        set_status_subtitle(
+        sync_header_state(
             "CID investigation chalu hai..." if cid_mode_state["active"] else "Dixit likh raha hai..."
         )
         fg_color = ft.Colors.ON_SECONDARY_CONTAINER
         dots = [
             ft.Container(
-                width=9,
-                height=9,
-                border_radius=5,
+                width=8,
+                height=8,
+                border_radius=4,
                 bgcolor=fg_color,
                 offset=ft.Offset(0, 0),
                 scale=1.0,
@@ -1001,15 +1231,16 @@ def main(page: ft.Page):
             for _ in range(3)
         ]
         wave_row = ft.Row(
-            spacing=7,
+            spacing=6,
             alignment=ft.MainAxisAlignment.CENTER,
             controls=dots,
         )
         bubble_container = ft.Container(
             content=wave_row,
             bgcolor=ft.Colors.SECONDARY_CONTAINER,
-            padding=ft.Padding(left=16, right=16, top=14, bottom=14),
-            border_radius=16,
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)),
+            padding=ft.Padding(left=16, right=16, top=13, bottom=13),
+            border_radius=make_bubble_radius(False),
         )
         row_control = ft.Row(
             alignment=ft.MainAxisAlignment.START,
@@ -1047,34 +1278,21 @@ def main(page: ft.Page):
                 stream_state["text_ctrl"] = txt_ctrl
                 body_items: list[ft.Control] = []
                 if is_cid:
-                    body_items.append(
-                        ft.Container(
-                            padding=ft.Padding(left=8, right=8, top=3, bottom=3),
-                            border_radius=8,
-                            bgcolor=ft.Colors.with_opacity(0.16, fg_color),
-                            content=ft.Row(
-                                spacing=5,
-                                tight=True,
-                                controls=[
-                                    ft.Icon(ft.Icons.SEARCH_ROUNDED, size=14, color=fg_color),
-                                    ft.Text(
-                                        "CID CASE REPORT",
-                                        size=10.5,
-                                        weight=ft.FontWeight.BOLD,
-                                        color=fg_color,
-                                    ),
-                                ],
-                            ),
-                        )
-                    )
+                    body_items.append(build_cid_header_pill(fg_color))
                 body_items.append(txt_ctrl)
                 row_control.controls = [
                     ft.Container(
                         content=ft.Column(spacing=5, tight=True, controls=body_items),
                         bgcolor=ft.Colors.SECONDARY_CONTAINER,
-                        padding=ft.Padding(left=12, right=12, top=10, bottom=10),
+                        border=ft.Border.all(
+                            1,
+                            ft.Colors.with_opacity(0.55, ft.Colors.AMBER)
+                            if is_cid
+                            else ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE),
+                        ),
+                        padding=ft.Padding(left=13, right=13, top=10, bottom=10),
                         border_radius=make_bubble_radius(False),
-                        width=288,
+                        width=MAX_BUBBLE_WIDTH,
                     )
                 ]
             elif stream_state["text_ctrl"] is not None:
@@ -1089,36 +1307,16 @@ def main(page: ft.Page):
         ):
             stop_event.set()
             stream_state["started"] = True
-            set_status_subtitle()
+            sync_header_state()
             reply_ts = ts_str or current_timestamp()
-            txt_control = ft.Text(
-                final_text,
-                color=fg_color,
-                size=15,
-                selectable=True,
+            txt_control = (
+                ft.Text(final_text, color=fg_color, size=15, selectable=True)
+                if is_error
+                else make_rich_or_plain_text(final_text, fg_color, size=15.0)
             )
             body_items: list[ft.Control] = []
             if is_cid and not is_error:
-                body_items.append(
-                    ft.Container(
-                        padding=ft.Padding(left=8, right=8, top=3, bottom=3),
-                        border_radius=8,
-                        bgcolor=ft.Colors.with_opacity(0.16, fg_color),
-                        content=ft.Row(
-                            spacing=5,
-                            tight=True,
-                            controls=[
-                                ft.Icon(ft.Icons.SEARCH_ROUNDED, size=14, color=fg_color),
-                                ft.Text(
-                                    "CID CASE REPORT",
-                                    size=10.5,
-                                    weight=ft.FontWeight.BOLD,
-                                    color=fg_color,
-                                ),
-                            ],
-                        ),
-                    )
-                )
+                body_items.append(build_cid_header_pill(fg_color))
             body_items.extend(
                 [
                     txt_control,
@@ -1141,9 +1339,15 @@ def main(page: ft.Page):
                 ft.Container(
                     content=bubble_body,
                     bgcolor=ft.Colors.SECONDARY_CONTAINER,
-                    padding=ft.Padding(left=12, right=12, top=10, bottom=7),
+                    border=ft.Border.all(
+                        1,
+                        ft.Colors.with_opacity(0.55, ft.Colors.AMBER)
+                        if (is_cid and not is_error)
+                        else ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE),
+                    ),
+                    padding=ft.Padding(left=13, right=13, top=10, bottom=7),
                     border_radius=make_bubble_radius(False),
-                    width=288,
+                    width=MAX_BUBBLE_WIDTH,
                 )
             ]
 
@@ -1157,6 +1361,8 @@ def main(page: ft.Page):
             (m.get("date") for m in chat_history if m.get("date")),
             current_date_iso(),
         )
+        if not chat_history:
+            chat_list.controls.append(hero_intro_card)
         add_bubble(STARTER_GREETING, is_user=False, date_iso=first_saved_date)
         for msg in chat_history:
             role = msg.get("role")
@@ -1179,6 +1385,7 @@ def main(page: ft.Page):
                     is_cid_case=is_cid,
                     is_error_reply=is_err,
                 )
+        sync_composer_controls()
 
     def clear_chat(e):
         chat_history.clear()
@@ -1190,13 +1397,12 @@ def main(page: ft.Page):
     def toggle_cid_mode(e):
         cid_mode_state["active"] = not cid_mode_state["active"]
         if cid_mode_state["active"]:
-            cid_btn.icon_color = ft.Colors.AMBER
-            user_input.hint_text = "CID Mode ON: photo, doc, ya case bhej..."
-            set_status_subtitle("CID Detective Mode • Barikiyaan scan")
+            cid_drawer_btn.icon_color = ft.Colors.AMBER
+            user_input.hint_text = "CID Mode ON: case, photo, ya doc bhej..."
         else:
-            cid_btn.icon_color = ft.Colors.ON_SURFACE_VARIANT
-            user_input.hint_text = "Bol bhai, ya photo/doc bhej..."
-            set_status_subtitle()
+            cid_drawer_btn.icon_color = ft.Colors.ON_SURFACE_VARIANT
+            user_input.hint_text = "Message Dikshu..."
+        sync_header_state()
         page.update()
 
     key_field = ft.TextField(
@@ -1242,12 +1448,45 @@ def main(page: ft.Page):
         key_dialog.open = True
         page.update()
 
+    avatar_badge = ft.Container(
+        width=36,
+        height=36,
+        border_radius=18,
+        gradient=user_gradient,
+        bgcolor=ft.Colors.PRIMARY,
+        alignment=ft.Alignment(0, 0),
+        content=ft.Text(
+            "D",
+            color=ft.Colors.WHITE,
+            weight=ft.FontWeight.BOLD,
+            size=16,
+        ),
+    )
+
     page.appbar = ft.AppBar(
+        leading=ft.Container(
+            padding=ft.Padding(left=10, top=6, bottom=6),
+            content=ft.Stack(
+                width=38,
+                height=38,
+                controls=[
+                    avatar_badge,
+                    ft.Container(right=0, bottom=0, content=presence_dot),
+                ],
+            ),
+        ),
         title=ft.Column(
             spacing=1,
             tight=True,
             controls=[
-                ft.Text("Dixit", weight=ft.FontWeight.BOLD, size=17),
+                ft.Row(
+                    spacing=6,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Text("Dixit", weight=ft.FontWeight.BOLD, size=17),
+                        cid_badge,
+                    ],
+                ),
                 status_text,
             ],
         ),
@@ -1271,15 +1510,12 @@ def main(page: ft.Page):
         ],
     )
 
-    render_saved_chat()
-
     def set_inputs_enabled(enabled: bool):
         user_input.disabled = not enabled
         send_btn.disabled = not enabled
-        attach_photo_btn.disabled = not enabled
-        attach_doc_btn.disabled = not enabled
-        voice_btn.disabled = not enabled
-        cid_btn.disabled = not enabled
+        mic_inline_btn.disabled = not enabled
+        plus_btn.disabled = not enabled
+        cid_drawer_btn.disabled = not enabled
 
     def _prepare_user_parts(user_text: str, batch_attachments: list[dict]) -> tuple[list[dict] | None, str | None]:
         user_parts: list[dict] = []
@@ -1410,7 +1646,6 @@ def main(page: ft.Page):
     def retry_last_turn(e=None):
         if not last_request_cache:
             return
-        # Remove trailing failed model message from history & UI if present
         if (
             chat_history
             and chat_history[-1].get("role") == "model"
@@ -1587,15 +1822,20 @@ def main(page: ft.Page):
 
         stop_event.set()
         set_inputs_enabled(True)
+        sync_composer_controls()
         page.update()
 
     def dispatch_send(override_text: str | None = None):
+        close_drawer_if_open()
         text = (override_text if override_text is not None else (user_input.value or "")).strip()
         batch_attachments = list(attachments)
         use_cid = cid_mode_state["active"]
 
         if not text and not batch_attachments:
             return
+
+        if hero_intro_card in chat_list.controls:
+            chat_list.controls.remove(hero_intro_card)
 
         img_paths = [a["path"] for a in batch_attachments if a["kind"] == "image" and a.get("path")]
         doc_list = [a for a in batch_attachments if a["kind"] == "doc" and a.get("path")]
@@ -1629,6 +1869,7 @@ def main(page: ft.Page):
             date_iso=user_date,
         )
         stop_event, update_streaming_text, finish_with_text = create_typing_wave_bubble()
+        sync_composer_controls()
         page.update()
 
         page.run_task(
@@ -1647,78 +1888,97 @@ def main(page: ft.Page):
     def send_message(e):
         dispatch_send()
 
-    vibe_row = ft.Row(
-        spacing=6,
-        scroll=ft.ScrollMode.AUTO,
-        controls=[
-            ft.Container(
-                padding=ft.Padding(left=10, right=10, top=5, bottom=5),
-                border_radius=16,
-                bgcolor=ft.Colors.SURFACE_CONTAINER,
-                on_click=lambda e, prompt=v_prompt: dispatch_send(prompt),
-                content=ft.Text(
-                    v_label,
-                    size=11.5,
-                    color=ft.Colors.ON_SURFACE_VARIANT,
+    def on_input_changed(e):
+        sync_composer_controls()
+        page.update()
+
+    # Wire up callbacks & controls now that all handlers are defined
+    vibe_row.controls = [
+        ft.Container(
+            padding=ft.Padding(left=11, right=11, top=6, bottom=6),
+            border_radius=16,
+            bgcolor=ft.Colors.SURFACE_CONTAINER,
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.09, ft.Colors.OUTLINE)),
+            on_click=lambda e, prompt=v_prompt: dispatch_send(prompt),
+            content=ft.Text(
+                v_label,
+                size=11.5,
+                color=ft.Colors.ON_SURFACE,
+            ),
+        )
+        for v_label, v_prompt in VIBE_CHIPS
+    ]
+    cid_drawer_btn.on_click = toggle_cid_mode
+
+    def _drawer_tile(icon, label: str, on_click, tint=None):
+        fg = tint or ft.Colors.PRIMARY
+        return ft.Container(
+            padding=ft.Padding(left=12, right=12, top=8, bottom=8),
+            border_radius=12,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
+            on_click=on_click,
+            content=ft.Row(
+                spacing=6,
+                tight=True,
+                controls=[
+                    ft.Icon(icon=icon, size=18, color=fg),
+                    ft.Text(label, size=12, weight=ft.FontWeight.W_500),
+                ],
+            ),
+        )
+
+    attach_drawer = ft.Container(
+        visible=False,
+        padding=8,
+        border_radius=14,
+        bgcolor=ft.Colors.SURFACE_CONTAINER,
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)),
+        content=ft.Row(
+            spacing=8,
+            scroll=ft.ScrollMode.AUTO,
+            controls=[
+                _drawer_tile(ft.Icons.ADD_PHOTO_ALTERNATE_ROUNDED, "Photos", pick_image),
+                _drawer_tile(ft.Icons.ATTACH_FILE_ROUNDED, "Docs", pick_document),
+                _drawer_tile(
+                    ft.Icons.SEARCH_ROUNDED,
+                    "CID Mode",
+                    toggle_cid_mode,
+                    tint=ft.Colors.AMBER,
                 ),
-            )
-            for v_label, v_prompt in VIBE_CHIPS
-        ],
+            ],
+        ),
     )
 
-    cid_btn = ft.IconButton(
-        icon=ft.Icons.SEARCH_ROUNDED,
-        icon_color=ft.Colors.ON_SURFACE_VARIANT,
-        tooltip="Toggle CID Case Mode",
-        on_click=toggle_cid_mode,
-    )
-    attach_photo_btn = ft.IconButton(
-        icon=ft.Icons.ADD_PHOTO_ALTERNATE_ROUNDED,
-        icon_color=ft.Colors.PRIMARY,
-        tooltip="Upload Photos (up to 15)",
-        on_click=pick_image,
-    )
-    attach_doc_btn = ft.IconButton(
-        icon=ft.Icons.ATTACH_FILE_ROUNDED,
-        icon_color=ft.Colors.PRIMARY,
-        tooltip="Upload Documents (up to 15)",
-        on_click=pick_document,
-    )
-    voice_btn = ft.IconButton(
-        icon=ft.Icons.MIC_ROUNDED,
-        icon_color=ft.Colors.PRIMARY,
-        tooltip="Record or Attach Voice Note",
-        on_click=toggle_voice_recording,
-    )
-    user_input = ft.TextField(
-        hint_text="Bol bhai, ya photo/doc bhej...",
-        expand=True,
-        border=ft.OutlineInputBorder(border_radius=24),
-        on_submit=send_message,
-    )
-    send_btn = ft.IconButton(
-        icon=ft.Icons.SEND_ROUNDED,
-        icon_color=ft.Colors.PRIMARY,
-        on_click=send_message,
-    )
+    plus_btn.on_click = toggle_attach_drawer
+    user_input.on_change = on_input_changed
+    user_input.on_submit = send_message
+    mic_inline_btn.on_click = toggle_voice_recording
+    send_btn.on_click = send_message
+
+    render_saved_chat()
+    sync_composer_controls()
 
     input_bar = ft.Container(
         padding=ft.Padding(left=8, right=8, top=6, bottom=10),
         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+        border=ft.Border.only(
+            top=ft.BorderSide(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE))
+        ),
         content=ft.Column(
             spacing=6,
             tight=True,
             controls=[
                 vibe_row,
+                attach_drawer,
                 preview_bar,
                 ft.Row(
-                    spacing=0,
+                    spacing=2,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
-                        cid_btn,
-                        attach_photo_btn,
-                        attach_doc_btn,
-                        voice_btn,
+                        plus_btn,
                         user_input,
+                        mic_inline_btn,
                         send_btn,
                     ],
                 ),
