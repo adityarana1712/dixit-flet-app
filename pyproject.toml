@@ -1,6 +1,6 @@
 [project]
 name = "dixit"
-version = "6"
+version = "7"
 description = "Chat with Dixit - a grown-up best friend with CID flair and random ideas"
 readme = "README.md"
 requires-python = ">=3.9"

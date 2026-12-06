@@ -221,3 +221,28 @@ def save_history(history: list):
             json.dump(sanitized, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+def export_backup_json(memories: list[str], history: list) -> str:
+    payload = {
+        "app": "Dixit",
+        "version": 7,
+        "exported_at": datetime.datetime.now().isoformat(),
+        "memories": list(memories[:MAX_MEMORIES]),
+        "history": load_history() if not history else history,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def import_backup_json(raw_json: str) -> tuple[list[str], list]:
+    data = json.loads(raw_json)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid backup format")
+    raw_mems = data.get("memories", [])
+    raw_hist = data.get("history", [])
+    if not isinstance(raw_mems, list) or not isinstance(raw_hist, list):
+        raise ValueError("Backup missing memories or history list")
+    cleaned_mems = [str(m).strip() for m in raw_mems if str(m).strip()][:MAX_MEMORIES]
+    save_memories(cleaned_mems)
+    save_history(raw_hist)
+    return cleaned_mems, load_history()

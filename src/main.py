@@ -1,4 +1,5 @@
 import os
+import json
 import math
 import time
 import asyncio
@@ -24,8 +25,10 @@ from persona import (
     get_dynamic_system_prompt,
 )
 from storage import (
+    export_backup_json,
     format_memory_snippet,
     get_session,
+    import_backup_json,
     load_api_key,
     load_history,
     load_memories,
@@ -94,6 +97,16 @@ def main(page: ft.Page):
     cid_mode_state = {"active": False}
     recording_state = {"active": False, "path": None}
     last_rendered_day = {"label": None}
+    last_request_cache: dict = {}
+
+    # Keep active ft.Audio references alive in page.services so Flet doesn't stop playback
+    active_audio_players: list = []
+
+    def show_snack(msg: str, duration: int = 1800):
+        snack = ft.SnackBar(content=ft.Text(msg), duration=duration)
+        page.overlay.append(snack)
+        snack.open = True
+        page.update()
 
     status_text = ft.Text(
         get_ambient_status(),
@@ -104,6 +117,7 @@ def main(page: ft.Page):
     def set_status_subtitle(custom_text: str | None = None):
         status_text.value = custom_text if custom_text else get_ambient_status()
 
+    # --- Lightbox for Images ---
     lightbox_image = ft.Image(
         src="",
         width=360,
@@ -135,24 +149,48 @@ def main(page: ft.Page):
         lightbox_dialog.open = True
         page.update()
 
+    # --- Memory Vault + Search + Backup/Restore ---
+    memory_search_input = ft.TextField(
+        hint_text="Search memories...",
+        prefix_icon=ft.Icons.SEARCH_ROUNDED,
+        dense=True,
+        on_change=lambda e: (refresh_memory_list(), page.update()),
+    )
     new_memory_input = ft.TextField(
         label="Add a memory / inside joke",
         hint_text="e.g., Ashu wears grey sneakers & loves cricket",
     )
-    memory_list_col = ft.Column(spacing=6, tight=True)
+    memory_list_col = ft.Column(
+        spacing=6,
+        tight=True,
+        scroll=ft.ScrollMode.AUTO,
+        height=210,
+    )
 
     def refresh_memory_list():
         memory_list_col.controls.clear()
-        if not memories:
+        query = (memory_search_input.value or "").strip().lower()
+        filtered = [
+            (idx, mem)
+            for idx, mem in enumerate(memories)
+            if not query or query in mem.lower()
+        ]
+        if not filtered:
+            empty_msg = (
+                "Koi matching memory nahi mili bhai."
+                if query
+                else "Abhi koi memory save nahi hai. Kisi chat bubble par 📌 tap kar ya yahan add kar."
+            )
             memory_list_col.controls.append(
                 ft.Text(
-                    "Abhi koi memory save nahi hai. Kisi chat bubble par 📌 tap kar ya yahan add kar.",
+                    empty_msg,
                     size=12.5,
                     color=ft.Colors.ON_SURFACE_VARIANT,
                 )
             )
             return
-        for idx, mem in enumerate(memories):
+
+        for idx, mem in filtered:
             def make_del(i: int):
                 def _del(e):
                     if 0 <= i < len(memories):
@@ -191,19 +229,74 @@ def main(page: ft.Page):
             del memories[MAX_MEMORIES:]
             save_memories(memories)
         refresh_memory_list()
-        snack = ft.SnackBar(
-            content=ft.Text("Dikshu ne yaad rakh liya 📌"),
-            duration=1600,
-        )
-        page.overlay.append(snack)
-        snack.open = True
-        page.update()
+        show_snack("Dikshu ne yaad rakh liya 📌", duration=1600)
 
     def add_memory_from_dialog(e=None):
         val = (new_memory_input.value or "").strip()
         if val:
             new_memory_input.value = ""
             add_memory_note(val)
+
+    backup_json_field = ft.TextField(
+        label="Backup JSON (Copy or Paste to Restore)",
+        multiline=True,
+        min_lines=5,
+        max_lines=8,
+        text_size=11.5,
+    )
+
+    def close_backup_dialog(e=None):
+        backup_dialog.open = False
+        page.update()
+
+    def handle_import_backup(e):
+        raw = (backup_json_field.value or "").strip()
+        if not raw:
+            show_snack("Pehle backup JSON paste kar bhai!")
+            return
+        try:
+            restored_mems, restored_hist = import_backup_json(raw)
+            memories.clear()
+            memories.extend(restored_mems)
+            chat_history.clear()
+            chat_history.extend(restored_hist)
+            refresh_memory_list()
+            render_saved_chat()
+            backup_dialog.open = False
+            show_snack("Backup restore ho gaya! ✅")
+        except Exception as ex:
+            show_snack(f"Invalid backup JSON: {ex}", duration=2600)
+
+    backup_dialog = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Backup & Restore"),
+        content=ft.Container(
+            width=340,
+            content=ft.Column(
+                tight=True,
+                spacing=8,
+                controls=[
+                    ft.Text(
+                        "Copy this JSON to save your memories & chat, or paste an older backup below to restore:",
+                        size=12,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                    ),
+                    backup_json_field,
+                ],
+            ),
+        ),
+        actions=[
+            ft.TextButton("Close", on_click=close_backup_dialog),
+            ft.Button("Restore JSON", on_click=handle_import_backup),
+        ],
+    )
+    page.overlay.append(backup_dialog)
+
+    def open_backup_dialog(e):
+        backup_json_field.value = export_backup_json(memories, chat_history)
+        memory_dialog.open = False
+        backup_dialog.open = True
+        page.update()
 
     def close_memory_dialog(e=None):
         memory_dialog.open = False
@@ -216,8 +309,9 @@ def main(page: ft.Page):
             width=340,
             content=ft.Column(
                 tight=True,
-                spacing=10,
+                spacing=8,
                 controls=[
+                    memory_search_input,
                     ft.Row(
                         spacing=6,
                         controls=[
@@ -234,15 +328,20 @@ def main(page: ft.Page):
                 ],
             ),
         ),
-        actions=[ft.TextButton("Done", on_click=close_memory_dialog)],
+        actions=[
+            ft.TextButton("Backup / Restore", on_click=open_backup_dialog),
+            ft.TextButton("Done", on_click=close_memory_dialog),
+        ],
     )
     page.overlay.append(memory_dialog)
 
     def open_memory_dialog(e):
+        memory_search_input.value = ""
         refresh_memory_list()
         memory_dialog.open = True
         page.update()
 
+    # --- Chat List & Background ---
     chat_list = ft.ListView(expand=True, spacing=12, auto_scroll=True, padding=15)
 
     chat_stage = ft.Container(
@@ -498,7 +597,12 @@ def main(page: ft.Page):
                 voice_btn.icon = ft.Icons.MIC_ROUNDED
                 voice_btn.icon_color = ft.Colors.PRIMARY
                 set_status_subtitle()
-                if target_path and os.path.exists(target_path) and len(attachments) < MAX_ATTACHMENTS:
+                if (
+                    target_path
+                    and os.path.exists(target_path)
+                    and os.path.getsize(target_path) > 256
+                    and len(attachments) < MAX_ATTACHMENTS
+                ):
                     attachments.append(
                         {
                             "kind": "audio",
@@ -507,6 +611,13 @@ def main(page: ft.Page):
                         }
                     )
                     refresh_preview_bar()
+                else:
+                    show_snack("Mic recording empty thi—audio file pick kar le bhai.")
+                    files = await file_picker.pick_files(
+                        allow_multiple=False,
+                        file_type=ft.FilePickerFileType.AUDIO,
+                    )
+                    _add_picked_files(files, "audio")
                 page.update()
         except Exception:
             recording_state["active"] = False
@@ -550,8 +661,21 @@ def main(page: ft.Page):
         is_user: bool = False,
         speak_text: str | None = None,
         pin_text: str | None = None,
+        on_retry=None,
     ) -> ft.Row:
         footer_controls: list[ft.Control] = []
+
+        if on_retry is not None:
+            footer_controls.append(
+                ft.IconButton(
+                    icon=ft.Icons.REFRESH_ROUNDED,
+                    icon_size=14,
+                    icon_color=ft.Colors.ERROR,
+                    tooltip="Retry sending",
+                    style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+                    on_click=on_retry,
+                )
+            )
 
         if pin_text:
             footer_controls.append(
@@ -660,6 +784,57 @@ def main(page: ft.Page):
     def build_audio_card(audio_name: str, audio_path: str | None, fg_color) -> ft.Container:
         size_str = format_file_size(audio_path) if audio_path else ""
         subtitle = f"Voice Note • {size_str}" if size_str else "Voice Note"
+        can_play = bool(audio_path and os.path.exists(audio_path) and hasattr(ft, "Audio"))
+
+        play_btn = ft.IconButton(
+            icon=ft.Icons.PLAY_ARROW_ROUNDED if can_play else ft.Icons.GRAPHIC_EQ_ROUNDED,
+            icon_color=fg_color,
+            icon_size=22,
+            tooltip="Play / Pause Voice Note" if can_play else "Voice Note",
+            style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+        )
+
+        if can_play:
+            play_state = {"player": None, "playing": False}
+
+            def toggle_play(e):
+                try:
+                    if play_state["player"] is None:
+                        player = ft.Audio(
+                            src=audio_path,
+                            autoplay=True,
+                            on_state_changed=lambda ev: _on_state(ev.data),
+                        )
+                        play_state["player"] = player
+                        active_audio_players.append(player)
+                        page.services.append(player)
+                        play_state["playing"] = True
+                        play_btn.icon = ft.Icons.PAUSE_ROUNDED
+                        page.update()
+                    elif play_state["playing"]:
+                        play_state["player"].pause()
+                        play_state["playing"] = False
+                        play_btn.icon = ft.Icons.PLAY_ARROW_ROUNDED
+                        page.update()
+                    else:
+                        play_state["player"].resume()
+                        play_state["playing"] = True
+                        play_btn.icon = ft.Icons.PAUSE_ROUNDED
+                        page.update()
+                except Exception:
+                    show_snack("Audio play nahi ho paya is device par.")
+
+            def _on_state(state_str):
+                if str(state_str).lower() == "completed":
+                    play_state["playing"] = False
+                    play_btn.icon = ft.Icons.PLAY_ARROW_ROUNDED
+                    try:
+                        page.update()
+                    except Exception:
+                        pass
+
+            play_btn.on_click = toggle_play
+
         return ft.Container(
             padding=10,
             border_radius=12,
@@ -668,11 +843,7 @@ def main(page: ft.Page):
                 spacing=8,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 controls=[
-                    ft.Icon(
-                        icon=ft.Icons.GRAPHIC_EQ_ROUNDED,
-                        color=fg_color,
-                        size=22,
-                    ),
+                    play_btn,
                     ft.Column(
                         spacing=2,
                         tight=True,
@@ -815,13 +986,13 @@ def main(page: ft.Page):
         set_status_subtitle(
             "CID investigation chalu hai..." if cid_mode_state["active"] else "Dixit likh raha hai..."
         )
-        dot_color = ft.Colors.ON_SECONDARY_CONTAINER
+        fg_color = ft.Colors.ON_SECONDARY_CONTAINER
         dots = [
             ft.Container(
                 width=9,
                 height=9,
                 border_radius=5,
-                bgcolor=dot_color,
+                bgcolor=fg_color,
                 offset=ft.Offset(0, 0),
                 scale=1.0,
                 animate_offset=ft.Animation(160, ft.AnimationCurve.EASE_IN_OUT),
@@ -847,10 +1018,11 @@ def main(page: ft.Page):
         chat_list.controls.append(row_control)
 
         stop_event = threading.Event()
+        stream_state = {"started": False, "text_ctrl": None}
 
         async def animate_wave():
             phase = 0.0
-            while not stop_event.is_set():
+            while not stop_event.is_set() and not stream_state["started"]:
                 for idx, dot in enumerate(dots):
                     s = math.sin(phase - idx * 0.9)
                     y_pos = -1.15 * max(0.0, s) + 0.25 * max(0.0, -s)
@@ -863,15 +1035,61 @@ def main(page: ft.Page):
                 phase += 0.55
                 await asyncio.sleep(0.14)
 
+        def update_streaming_text(partial_text: str, is_cid: bool = False):
+            if not stream_state["started"]:
+                stream_state["started"] = True
+                txt_ctrl = ft.Text(
+                    partial_text,
+                    color=fg_color,
+                    size=15,
+                    selectable=True,
+                )
+                stream_state["text_ctrl"] = txt_ctrl
+                body_items: list[ft.Control] = []
+                if is_cid:
+                    body_items.append(
+                        ft.Container(
+                            padding=ft.Padding(left=8, right=8, top=3, bottom=3),
+                            border_radius=8,
+                            bgcolor=ft.Colors.with_opacity(0.16, fg_color),
+                            content=ft.Row(
+                                spacing=5,
+                                tight=True,
+                                controls=[
+                                    ft.Icon(ft.Icons.SEARCH_ROUNDED, size=14, color=fg_color),
+                                    ft.Text(
+                                        "CID CASE REPORT",
+                                        size=10.5,
+                                        weight=ft.FontWeight.BOLD,
+                                        color=fg_color,
+                                    ),
+                                ],
+                            ),
+                        )
+                    )
+                body_items.append(txt_ctrl)
+                row_control.controls = [
+                    ft.Container(
+                        content=ft.Column(spacing=5, tight=True, controls=body_items),
+                        bgcolor=ft.Colors.SECONDARY_CONTAINER,
+                        padding=ft.Padding(left=12, right=12, top=10, bottom=10),
+                        border_radius=make_bubble_radius(False),
+                        width=288,
+                    )
+                ]
+            elif stream_state["text_ctrl"] is not None:
+                stream_state["text_ctrl"].value = partial_text
+
         def finish_with_text(
             final_text: str,
             ts_str: str | None = None,
             is_cid: bool = False,
             is_error: bool = False,
+            on_retry=None,
         ):
             stop_event.set()
+            stream_state["started"] = True
             set_status_subtitle()
-            fg_color = ft.Colors.ON_SECONDARY_CONTAINER
             reply_ts = ts_str or current_timestamp()
             txt_control = ft.Text(
                 final_text,
@@ -910,6 +1128,7 @@ def main(page: ft.Page):
                         is_user=False,
                         speak_text=final_text if not is_error else None,
                         pin_text=final_text if not is_error else None,
+                        on_retry=on_retry if is_error else None,
                     ),
                 ]
             )
@@ -929,7 +1148,7 @@ def main(page: ft.Page):
             ]
 
         page.run_task(animate_wave)
-        return stop_event, finish_with_text
+        return stop_event, update_streaming_text, finish_with_text
 
     def render_saved_chat():
         chat_list.controls.clear()
@@ -1131,15 +1350,96 @@ def main(page: ft.Page):
 
         return user_parts, None
 
-    def _post_with_socket_recovery(
-        url: str, headers: dict, payload: dict, timeout: int
-    ) -> requests.Response:
+    def _stream_sse_request(
+        url: str,
+        headers: dict,
+        payload: dict,
+        timeout: int,
+        on_chunk,
+    ) -> tuple[bool, str]:
+        def _open_stream(sess: requests.Session):
+            return sess.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=timeout,
+                stream=True,
+            )
+
         sess = get_session()
         try:
-            return sess.post(url, headers=headers, json=payload, timeout=timeout)
+            res = _open_stream(sess)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, OSError):
-            fresh_sess = reset_session()
-            return fresh_sess.post(url, headers=headers, json=payload, timeout=timeout)
+            res = _open_stream(reset_session())
+
+        with res:
+            if res.status_code in (429, 503):
+                return False, f"{res.status_code}"
+            if not res.ok:
+                return False, f"{res.status_code}: {res.text[:180]}"
+
+            accumulated = ""
+            for raw_line in res.iter_lines(decode_unicode=True):
+                if not raw_line:
+                    continue
+                line = raw_line.strip()
+                if not line.startswith("data:"):
+                    continue
+                json_str = line[5:].strip()
+                if not json_str or json_str == "[DONE]":
+                    continue
+                try:
+                    chunk_obj = json.loads(json_str)
+                    candidates = chunk_obj.get("candidates") or []
+                    if not candidates:
+                        continue
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    for p in parts:
+                        piece = p.get("text")
+                        if piece:
+                            accumulated += piece
+                            on_chunk(accumulated)
+                except Exception:
+                    continue
+
+            final_txt = accumulated.strip()
+            if not final_txt:
+                return False, "Empty SSE stream"
+            return True, final_txt
+
+    def retry_last_turn(e=None):
+        if not last_request_cache:
+            return
+        # Remove trailing failed model message from history & UI if present
+        if (
+            chat_history
+            and chat_history[-1].get("role") == "model"
+            and any(
+                "network hang ho gaya" in str(p.get("text", ""))
+                for p in chat_history[-1].get("parts", [])
+            )
+        ):
+            chat_history.pop()
+            save_history(chat_history)
+        if chat_list.controls:
+            chat_list.controls.pop()
+
+        set_inputs_enabled(False)
+        stop_event, update_streaming_text, finish_with_text = create_typing_wave_bubble()
+        page.update()
+
+        page.run_task(
+            handle_fetch_reply,
+            last_request_cache["text"],
+            last_request_cache["attachments"],
+            last_request_cache["user_ts"],
+            last_request_cache["user_date"],
+            last_request_cache["use_cid"],
+            stop_event,
+            update_streaming_text,
+            finish_with_text,
+            True,
+        )
 
     async def handle_fetch_reply(
         user_text: str,
@@ -1148,22 +1448,36 @@ def main(page: ft.Page):
         user_date: str,
         use_cid: bool,
         stop_event: threading.Event,
+        update_streaming_text,
         finish_with_text,
+        is_retry: bool = False,
     ):
         prep_start = time.perf_counter()
         has_heavy_media = bool(batch_attachments)
+        loop = asyncio.get_running_loop()
 
-        user_parts, prep_err = await asyncio.to_thread(
-            _prepare_user_parts, user_text, batch_attachments
-        )
-        if prep_err or not user_parts:
-            finish_with_text(
-                prep_err or "Attachment read nahi ho paya bhai!", is_error=True
+        if not is_retry:
+            user_parts, prep_err = await asyncio.to_thread(
+                _prepare_user_parts, user_text, batch_attachments
             )
-            stop_event.set()
-            set_inputs_enabled(True)
-            page.update()
-            return
+            if prep_err or not user_parts:
+                finish_with_text(
+                    prep_err or "Attachment read nahi ho paya bhai!", is_error=True
+                )
+                stop_event.set()
+                set_inputs_enabled(True)
+                page.update()
+                return
+
+            chat_history.append(
+                {
+                    "role": "user",
+                    "parts": user_parts,
+                    "timestamp": user_ts,
+                    "date": user_date,
+                }
+            )
+            save_history(chat_history)
 
         active_key = load_api_key()
         if not active_key:
@@ -1181,16 +1495,6 @@ def main(page: ft.Page):
             "X-goog-api-key": active_key,
         }
 
-        chat_history.append(
-            {
-                "role": "user",
-                "parts": user_parts,
-                "timestamp": user_ts,
-                "date": user_date,
-            }
-        )
-        save_history(chat_history)
-
         payload = {
             "system_instruction": {
                 "parts": [{"text": get_dynamic_system_prompt(memories, cid_mode=use_cid)}]
@@ -1202,61 +1506,61 @@ def main(page: ft.Page):
             },
         }
 
-        req_timeout = 38 if has_heavy_media else 20
+        req_timeout = 38 if has_heavy_media else 22
         prep_elapsed = time.perf_counter() - prep_start
 
         last_err = None
         success = False
 
+        def push_chunk_to_ui(text_so_far: str):
+            def _apply():
+                update_streaming_text(text_so_far, is_cid=use_cid)
+                try:
+                    page.update()
+                except Exception:
+                    pass
+
+            loop.call_soon_threadsafe(_apply)
+
         for model in MODELS:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
             api_start = time.perf_counter()
             try:
-                res = await asyncio.to_thread(
-                    _post_with_socket_recovery,
+                ok, result_or_err = await asyncio.to_thread(
+                    _stream_sse_request,
                     url,
                     request_headers,
                     payload,
                     req_timeout,
+                    push_chunk_to_ui,
                 )
                 api_elapsed = time.perf_counter() - api_start
                 print(
-                    f"[Dixit] model={model} cid={use_cid} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s status={res.status_code}"
+                    f"[Dixit] stream model={model} cid={use_cid} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s ok={ok}"
                 )
-                if res.status_code in (429, 503):
-                    last_err = f"{res.status_code} on {model}"
-                    await asyncio.sleep(0.3)
+                if not ok:
+                    last_err = f"{result_or_err} on {model}"
+                    await asyncio.sleep(0.25)
                     continue
-                if not res.ok:
-                    last_err = f"{res.status_code} on {model}: {res.text[:180]}"
-                    continue
-                data = res.json()
-                parts = data["candidates"][0]["content"]["parts"]
-                bot_reply = next(
-                    (p["text"].strip() for p in parts if "text" in p and p["text"].strip()),
-                    "",
-                )
-                if not bot_reply:
-                    last_err = f"Empty text response from {model}"
-                    continue
+
                 reply_ts = current_timestamp()
                 reply_date = current_date_iso()
                 chat_history.append(
                     {
                         "role": "model",
-                        "parts": [{"text": bot_reply}],
+                        "parts": [{"text": result_or_err}],
                         "timestamp": reply_ts,
                         "date": reply_date,
                     }
                 )
                 save_history(chat_history)
-                finish_with_text(bot_reply, reply_ts, is_cid=use_cid, is_error=False)
+                finish_with_text(result_or_err, reply_ts, is_cid=use_cid, is_error=False)
                 success = True
                 break
             except Exception as ex:
                 api_elapsed = time.perf_counter() - api_start
                 print(
-                    f"[Dixit] model={model} cid={use_cid} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s err={ex}"
+                    f"[Dixit] stream model={model} cid={use_cid} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s err={ex}"
                 )
                 last_err = ex
 
@@ -1273,7 +1577,13 @@ def main(page: ft.Page):
                 }
             )
             save_history(chat_history)
-            finish_with_text(err_msg, err_ts, is_cid=False, is_error=True)
+            finish_with_text(
+                err_msg,
+                err_ts,
+                is_cid=False,
+                is_error=True,
+                on_retry=retry_last_turn,
+            )
 
         stop_event.set()
         set_inputs_enabled(True)
@@ -1293,6 +1603,17 @@ def main(page: ft.Page):
 
         user_ts = current_timestamp()
         user_date = current_date_iso()
+        last_request_cache.clear()
+        last_request_cache.update(
+            {
+                "text": text,
+                "attachments": batch_attachments,
+                "user_ts": user_ts,
+                "user_date": user_date,
+                "use_cid": use_cid,
+            }
+        )
+
         if override_text is None:
             user_input.value = ""
         clear_attachment()
@@ -1307,7 +1628,7 @@ def main(page: ft.Page):
             timestamp=user_ts,
             date_iso=user_date,
         )
-        stop_event, finish_with_text = create_typing_wave_bubble()
+        stop_event, update_streaming_text, finish_with_text = create_typing_wave_bubble()
         page.update()
 
         page.run_task(
@@ -1318,7 +1639,9 @@ def main(page: ft.Page):
             user_date,
             use_cid,
             stop_event,
+            update_streaming_text,
             finish_with_text,
+            False,
         )
 
     def send_message(e):
@@ -1370,7 +1693,7 @@ def main(page: ft.Page):
     user_input = ft.TextField(
         hint_text="Bol bhai, ya photo/doc bhej...",
         expand=True,
-        border_radius=24,
+        border=ft.OutlineInputBorder(border_radius=24),
         on_submit=send_message,
     )
     send_btn = ft.IconButton(
