@@ -44,6 +44,7 @@ from storage import (
 MAX_ATTACHMENTS = 15
 MAX_CONTEXT_MESSAGES = 10
 MAX_BUBBLE_WIDTH = 310
+LAST_ITEM_KEY = "last_chat_item"
 
 MODELS = [
     "gemini-3.5-flash-lite",
@@ -224,6 +225,7 @@ def main(page: ft.Page):
     active_audio_players: list = []
     current_audio_state: dict = {"player": None, "playing": False, "btn": None}
     attachments: list[dict] = []
+    user_is_scrolled_up = {"flag": False}
 
     clipboard_service = None
     try:
@@ -654,48 +656,62 @@ def main(page: ft.Page):
         page.update()
 
     # --- Chat List, Hero Intro Card & Scroll-to-Bottom Pill ---
+    def assign_last_item_key():
+        for ctrl in chat_list.controls:
+            if getattr(ctrl, "key", None) == LAST_ITEM_KEY:
+                ctrl.key = None
+        if chat_list.controls:
+            chat_list.controls[-1].key = LAST_ITEM_KEY
+
     async def scroll_to_bottom(e=None):
+        user_is_scrolled_up["flag"] = False
         scroll_down_btn.visible = False
-        chat_list.auto_scroll = True
-        try:
-            await chat_list.scroll_to(offset=-1, duration=140)
-        except Exception:
-            try:
-                chat_list.scroll_to(-1)
-            except Exception:
-                pass
         try:
             page.update()
         except Exception:
             pass
-
-    async def force_scroll_bottom():
-        if scroll_down_btn.visible or chat_search_state["query"]:
-            return
-        chat_list.auto_scroll = True
         try:
-            await chat_list.scroll_to(offset=-1, duration=80)
+            if chat_list.controls:
+                chat_list.controls[-1].key = LAST_ITEM_KEY
+                await chat_list.scroll_to(key=LAST_ITEM_KEY, duration=150)
+            else:
+                await chat_list.scroll_to(offset=-1, duration=150)
         except Exception:
             try:
-                chat_list.scroll_to(-1)
+                await chat_list.scroll_to(offset=-1, duration=0)
             except Exception:
                 pass
 
-    def maybe_autoscroll():
-        if not scroll_down_btn.visible and not chat_search_state["query"]:
-            chat_list.auto_scroll = True
-        else:
-            chat_list.auto_scroll = False
+    async def force_scroll_bottom(force: bool = True):
+        if chat_search_state["query"]:
+            return
+        if not force and user_is_scrolled_up["flag"]:
+            return
+        user_is_scrolled_up["flag"] = False
+        scroll_down_btn.visible = False
+        try:
+            if chat_list.controls:
+                chat_list.controls[-1].key = LAST_ITEM_KEY
+                await chat_list.scroll_to(key=LAST_ITEM_KEY, duration=0)
+            else:
+                await chat_list.scroll_to(offset=-1, duration=0)
+        except Exception:
+            try:
+                await chat_list.scroll_to(offset=-1, duration=0)
+            except Exception:
+                pass
 
     def on_chat_scroll(e):
+        if chat_search_state["query"]:
+            return
         try:
             pixels = getattr(e, "pixels", None)
             max_extent = getattr(e, "max_scroll_extent", None)
             if pixels is not None and max_extent is not None and max_extent > 0:
-                far_up = (max_extent - pixels) > 160
+                far_up = (max_extent - pixels) > 80
+                user_is_scrolled_up["flag"] = far_up
                 if scroll_down_btn.visible != far_up:
                     scroll_down_btn.visible = far_up
-                    chat_list.auto_scroll = not far_up
                     page.update()
         except Exception:
             pass
@@ -703,8 +719,8 @@ def main(page: ft.Page):
     chat_list = ft.ListView(
         expand=True,
         spacing=12,
-        auto_scroll=True,
-        padding=ft.Padding(left=14, right=14, top=14, bottom=18),
+        auto_scroll=False,
+        padding=ft.Padding(left=14, right=14, top=14, bottom=36),
         on_scroll=on_chat_scroll,
     )
 
@@ -798,8 +814,8 @@ def main(page: ft.Page):
             chat_search_state["query"] = ""
             chat_search_field.value = ""
             chat_search_count_text.value = ""
+            user_is_scrolled_up["flag"] = False
             scroll_down_btn.visible = False
-            chat_list.auto_scroll = True
             render_saved_chat()
         page.update()
 
@@ -1640,6 +1656,7 @@ def main(page: ft.Page):
         chat_list.controls.append(
             build_bubble_row(bubble_content, is_user, is_cid_case=is_cid_case)
         )
+        assign_last_item_key()
         return txt_control
 
     def stop_active_stream(e=None):
@@ -1649,7 +1666,6 @@ def main(page: ft.Page):
             show_snack("Stream rok diya bhai ⏹️", duration=1300)
 
     def create_typing_wave_bubble(cancel_event: threading.Event):
-        maybe_autoscroll()
         maybe_add_day_divider(current_date_iso())
         sync_header_state(
             "CID investigation chalu hai..." if cid_mode_state["active"] else "Dixit likh raha hai..."
@@ -1694,7 +1710,8 @@ def main(page: ft.Page):
             controls=[bubble_container],
         )
         chat_list.controls.append(row_control)
-        page.run_task(force_scroll_bottom)
+        assign_last_item_key()
+        page.run_task(force_scroll_bottom, True)
 
         stop_event = threading.Event()
         stream_state = {"started": False, "text_ctrl": None}
@@ -1712,10 +1729,9 @@ def main(page: ft.Page):
                 except Exception:
                     break
                 phase += 0.55
-                await asyncio.sleep(0.14)
+                await asyncio.sleep(0.16)
 
         def update_streaming_text(partial_text: str, is_cid: bool = False):
-            maybe_autoscroll()
             clean_partial = repair_mojibake(partial_text)
             if not stream_state["started"]:
                 stream_state["started"] = True
@@ -1758,7 +1774,9 @@ def main(page: ft.Page):
                 ]
             elif stream_state["text_ctrl"] is not None:
                 stream_state["text_ctrl"].value = clean_partial
-            page.run_task(force_scroll_bottom)
+            assign_last_item_key()
+            if not user_is_scrolled_up["flag"]:
+                page.run_task(force_scroll_bottom, False)
 
         def finish_with_text(
             final_text: str,
@@ -1767,7 +1785,6 @@ def main(page: ft.Page):
             is_error: bool = False,
             on_retry=None,
         ):
-            maybe_autoscroll()
             clean_final = repair_mojibake(final_text)
             stop_event.set()
             stream_state["started"] = True
@@ -1815,7 +1832,8 @@ def main(page: ft.Page):
                     width=MAX_BUBBLE_WIDTH,
                 )
             ]
-            page.run_task(force_scroll_bottom)
+            assign_last_item_key()
+            page.run_task(force_scroll_bottom, True)
 
         page.run_task(animate_wave)
         return stop_event, update_streaming_text, finish_with_text
@@ -1874,9 +1892,10 @@ def main(page: ft.Page):
                         ),
                     )
                 )
+        assign_last_item_key()
         sync_composer_controls()
         if not search_q:
-            page.run_task(force_scroll_bottom)
+            page.run_task(force_scroll_bottom, True)
 
     def clear_chat(e):
         pause_any_active_audio()
@@ -2060,7 +2079,7 @@ def main(page: ft.Page):
                     }
                 )
             except Exception as ex:
-                return None, f"`{aud.get('name', 'Voice Note')}` read nahi ho paya bhai! (Error: {ex})"
+                return None, f"`{aud.get('name', 'Voice Note')}` read nahi ho payi bhai! (Error: {ex})"
 
         if img_items and doc_items:
             default_prompt = (
@@ -2167,9 +2186,10 @@ def main(page: ft.Page):
             save_history(sanitize_history_entries(chat_history))
         if chat_list.controls:
             chat_list.controls.pop()
+            assign_last_item_key()
 
+        user_is_scrolled_up["flag"] = False
         scroll_down_btn.visible = False
-        chat_list.auto_scroll = True
         cancel_ev = threading.Event()
         stream_control["cancel_event"] = cancel_ev
         stream_control["active"] = True
@@ -2373,8 +2393,8 @@ def main(page: ft.Page):
             chat_search_bar.visible = False
             chat_search_state["open"] = False
 
+        user_is_scrolled_up["flag"] = False
         scroll_down_btn.visible = False
-        chat_list.auto_scroll = True
 
         if hero_intro_card in chat_list.controls:
             chat_list.controls.remove(hero_intro_card)
@@ -2425,7 +2445,7 @@ def main(page: ft.Page):
         stop_event, update_streaming_text, finish_with_text = create_typing_wave_bubble(cancel_ev)
         sync_composer_controls()
         page.update()
-        page.run_task(force_scroll_bottom)
+        page.run_task(force_scroll_bottom, True)
 
         page.run_task(
             handle_fetch_reply,
@@ -2549,7 +2569,7 @@ def main(page: ft.Page):
             controls=[chat_stage, input_bar],
         )
     )
-    page.run_task(force_scroll_bottom)
+    page.run_task(force_scroll_bottom, True)
 
 
 ft.run(main)
