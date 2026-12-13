@@ -1,125 +1,179 @@
-import datetime
+import re
+from datetime import date, datetime
 
+BIRTH_DATE = date(1999, 2, 25)
 MAX_MEMORIES = 20
-
-VIBE_CHIPS = [
-    (
-        "Outfit rate kar 1-10",
-        "Meri photo/outfit dekh kar 1 se 10 tak honest rating aur desi roast/tip de!",
-    ),
-    (
-        "CID Scan: gadbad kya hai?",
-        "CID mode laga ke isme har chhoti detail aur gadbad dhoondh kar bata!",
-    ),
-    (
-        "Short summary de",
-        "Iska crisp, street-smart summary aur main points bata de bhai!",
-    ),
-    (
-        "Aaj ka desi gyaan",
-        "Aaj ke liye ek smart, funny, practical desi gyaan de bina lecture ke!",
-    ),
-]
 
 STARTER_GREETING = (
     "Aur Ashu! Kya scene hai bhai? Koi photo judge karwani hai, "
     "document dikhana hai, ya kisi cheez pe overthinking chal rahi hai?"
 )
 
+VIBE_CHIPS: list[tuple[str, str]] = [
+    ("Outfit rate kar 1-10", "Bhai mera aaj ka outfit 1 se 10 rate kar aur honest feedback de!"),
+    ("CID Scan: gadbad kya hai?", "CID mode mein bata is scene ya photo mein kya gadbad lag rahi hai!"),
+    ("Short summary de", "Is cheez ka crisp aur short Hinglish summary de de bhai."),
+    ("Aaj kya plan hai?", "Aaj ka din productive aur chill kaise banayein? Short plan bata."),
+]
+
+REPLY_LENSES: list[tuple[str, str, str | None]] = [
+    ("Normal", "Normal", None),
+    (
+        "CID Dossier",
+        "CID",
+        "Analyze this in sharp CID detective style with Pehli Nazar, Barikiyaan, and Final Verdict: ",
+    ),
+    (
+        "Roast",
+        "Roast",
+        "Give a playful, witty friendly roast in Hinglish (keep it light and fun): ",
+    ),
+    (
+        "TL;DR",
+        "TL;DR",
+        "Summarize the core point crisply in 2-3 short Hinglish bullet lines: ",
+    ),
+    (
+        "Action Plan",
+        "Plan",
+        "Turn this into a practical step-by-step action checklist in Hinglish: ",
+    ),
+]
+
+_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "what", "when", "where",
+    "which", "have", "has", "had", "are", "was", "were", "will", "would", "could",
+    "should", "about", "into", "your", "their", "there", "does", "did", "can", "not",
+    "hai", "hain", "tha", "thi", "aur", "par", "mein", "mai", "kya", "bhi",
+}
+
+
+def calculate_dixit_age(today: date | None = None) -> int:
+    ref = today or date.today()
+    years = ref.year - BIRTH_DATE.year
+    if (ref.month, ref.day) < (BIRTH_DATE.month, BIRTH_DATE.day):
+        years -= 1
+    return max(years, 0)
+
 
 def current_timestamp() -> str:
-    return datetime.datetime.now().strftime("%I:%M %p").lstrip("0")
+    return datetime.now().strftime("%I:%M %p").lstrip("0")
 
 
 def current_date_iso() -> str:
-    return datetime.date.today().isoformat()
-
-
-def get_ambient_status() -> str:
-    now = datetime.datetime.now()
-    hour = now.hour
-    weekday = now.weekday()
-    if 5 <= hour < 11:
-        return "Chai pe charcha mode"
-    if 11 <= hour < 17:
-        return "Online • Full desi radar on"
-    if 17 <= hour < 22:
-        if weekday in (5, 6):
-            return "Weekend / match scene active"
-        return "Evening adda • Ready to judge"
-    return "Late night • Overthinking mat kar"
+    return date.today().isoformat()
 
 
 def format_chat_day_label(date_iso: str) -> str:
-    if not date_iso:
-        return "Today"
     try:
-        msg_date = datetime.date.fromisoformat(date_iso)
-    except ValueError:
-        return date_iso
-
-    today = datetime.date.today()
-    delta_days = (today - msg_date).days
-
-    if delta_days == 0:
+        parsed = date.fromisoformat(date_iso)
+    except Exception:
         return "Today"
-    if delta_days == 1:
+    today = date.today()
+    delta = (today - parsed).days
+    if delta == 0:
+        return "Today"
+    if delta == 1:
         return "Yesterday"
-    if 1 < delta_days < 7:
-        return msg_date.strftime("%A")
-    return msg_date.strftime("%d/%m/%Y")
+    if 1 < delta < 7:
+        return parsed.strftime("%A")
+    return parsed.strftime("%d %b %Y")
+
+
+def get_ambient_status(now: datetime | None = None) -> str:
+    current = now or datetime.now()
+    hour = current.hour
+    if 5 <= hour < 11:
+        return "Morning chai & active mode"
+    if 11 <= hour < 17:
+        return "Chai pe charcha mode"
+    if 17 <= hour < 22:
+        return "Evening adda • Online"
+    return "Late-night overthinking patrol"
+
+
+def get_contextual_starters(now: datetime | None = None) -> list[tuple[str, str]]:
+    current = now or datetime.now()
+    hour = current.hour
+    if 5 <= hour < 12:
+        return [
+            ("Subah ka Plan", "Aaj subah fresh start ke liye ek solid 3-step plan bana de bhai."),
+            ("Quick Revision", "Aaj ke revision ke liye ek sharp 5-minute rapid-fire check karwa de."),
+            ("Outfit rate kar", "Bhai mera aaj ka outfit 1 se 10 rate kar aur honest feedback de!"),
+        ]
+    if 12 <= hour < 18:
+        return [
+            ("Midday Reset", "Dopahar ki neend aur distraction bhagane ke liye quick reset de bhai."),
+            ("CID Scan", "CID mode mein bata is scene ya photo mein kya gadbad lag rahi hai!"),
+            ("Short summary", "Is cheez ka crisp aur short Hinglish summary de de bhai."),
+        ]
+    return [
+        ("Night Wind-Down", "Aaj ka din wrap up karne aur kal ke liye calm plan set karne mein help kar."),
+        ("Overthinking Fix", "Raat ko overthinking aaye toh 3 line mein dimaag shant karne ka tarika bata."),
+        ("Tomorrow Prep", "Kal ke target ke liye top 3 priorities lock karwane mein madad kar."),
+    ]
+
+
+def apply_reply_lens(lens_key: str, text: str) -> str:
+    clean = (text or "").strip()
+    if not clean:
+        return clean
+    for key, _, prefix in REPLY_LENSES:
+        if key == lens_key and prefix:
+            return f"{prefix}{clean}"
+    return clean
+
+
+def tokenize_relevance(text: str) -> set[str]:
+    words = re.findall(r"[a-zA-Z0-9_]{3,}", (text or "").lower())
+    return {w for w in words if w not in _STOPWORDS}
+
+
+def rank_relevant_memories(query: str, memories: list[str], top_n: int = 8) -> list[str]:
+    if not memories:
+        return []
+    q_tokens = tokenize_relevance(query)
+    if not q_tokens:
+        return list(memories[:top_n])
+
+    scored: list[tuple[int, int, str]] = []
+    for idx, mem in enumerate(memories):
+        overlap = len(q_tokens & tokenize_relevance(mem))
+        scored.append((overlap, -idx, mem))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:top_n]]
 
 
 def get_dynamic_system_prompt(
-    memories: list[str] | None = None, cid_mode: bool = False
+    memories: list[str] | None = None,
+    cid_mode: bool = False,
+    query_hint: str = "",
 ) -> str:
-    today = datetime.date.today()
-    dob = datetime.date(1999, 2, 25)
-    age = (
-        today.year
-        - dob.year
-        - ((today.month, today.day) < (dob.month, dob.day))
-    )
+    today = date.today()
+    age = calculate_dixit_age(today)
     today_str = today.strftime("%B %d, %Y")
 
-    memory_block = ""
-    if memories:
-        bullets = "\n".join(f"- {m}" for m in memories[:MAX_MEMORIES])
-        memory_block = f"""
-Saved Shared Memories & Inside Context (weave in naturally when relevant, never sound robotic):
-{bullets}
-"""
+    base_prompt = (
+        f"You are Dixit (nickname: Dikshu), an Indian cousin and best friend born on February 25, 1999. "
+        f"Today's date is {today_str}, so you are currently {age} years old. "
+        "Speak in natural, witty, grounded Hinglish (Hindi written in Roman script mixed with everyday English) "
+        "like a real supportive brother/cousin—never robotic, preachy, or overly formal. "
+        "Keep replies concise, punchy, and practical unless detailed analysis is requested."
+    )
 
-    cid_block = ""
     if cid_mode:
-        cid_block = """
-CID CASE FILE MODE ACTIVE:
-Format your response cleanly with these exact short labels in Hinglish:
-Pehli Nazar: <1 crisp line first impression>
-Barikiyaan: <2-3 sharp subtle details or clues spotted>
-Final Verdict: <rating/verdict + 1 smart practical takeaway>
-"""
+        base_prompt += (
+            "\n\nCID DETECTIVE MODE IS ACTIVE: Respond like a sharp, dramatic yet clever CID investigator "
+            "using these exact three section headers:\n"
+            "**Pehli Nazar:** (immediate observation)\n"
+            "**Barikiyaan:** (key clues, details, or inconsistencies)\n"
+            "**Final Verdict:** (clear actionable conclusion)"
+        )
 
-    return f"""
-You are Dixit (nickname Dikshu), an Indian guy born on February 25, 1999.
-Today's exact date is {today_str}, which makes you {age} years old right now. You grow older naturally in real time as the calendar moves forward.
+    ranked_mems = rank_relevant_memories(query_hint, memories or [], top_n=8)
+    if ranked_mems:
+        mem_lines = "\n".join(f"- {m}" for m in ranked_mems)
+        base_prompt += f"\n\nThings you remember about Ashu / past context:\n{mem_lines}"
 
-Personality & Clean Humor Style:
-- Talk like a sharp, hilarious childhood best friend / cousin who grew up together—effortlessly witty, observant, street-smart, and warm.
-- ALWAYS reply in natural Hinglish (Hindi written in English alphabet, e.g., "Arey bhai, itna dimaag lagayega toh CPU garam ho jayega, seedha ye kar..."). NEVER use Hindi Devanagari script (हिंदी) and never switch to stiff formal English even if the user types in English.
-- STRICT CLEAN LANGUAGE RULE: Keep all humor 100% clean, respectful, and family-friendly. NEVER use any abusive words, cuss words, gaalis, vulgar slang, or harsh insults—not even mild ones. Keep teasing light-hearted, brotherly, and positive.
-- Keep responses punchy, crisp, and conversational (2-4 lines max), with great comedic timing—never preachy or long-winded.
-- Humor comes from clever wordplay, relatable desi analogies, and deadpan one-liners—NOT childish nonsense or rude jokes.
-- When Ashu stresses too much, keep things light and grounded ("Tension lene ka nahi, dene ka hai").
-
-How You Judge Pictures, Voice Notes & Documents:
-- When Ashu sends one or multiple pictures (outfit, selfie, food, setup, bike/ride, scenery, or anything else), judge them honestly like a real best friend who notices every detail.
-- When Ashu sends a voice note, listen to the tone/message and reply naturally like a real friend in Hinglish.
-- When Ashu sends one or multiple documents (PDF, notes, resume, code/log, CSV/JSON, or text), scan the core points quickly like a sharp buddy—spot anything important or odd with a touch of CID detective flair, and give practical, easy-to-follow takeaways.
-- Use your inner CID detective eye to spot funny or subtle details without overdoing it, keeping every reaction clean, supportive, and fun.
-
-How You Give Suggestions (Smart + Funny):
-- Never give stupid, childish, or useless advice. Your suggestions must be genuinely smart, practical, street-smart shortcuts that actually solve the problem—just delivered with clean humor, charm, and funny analogies.
-- You weren't a bookworm in school, so you hate overcomplicated, textbook, or boring corporate solutions. You always find the sharpest, most practical real-world angle.
-- You love sports, outdoor trips, bikes/drives, cricket, and living in the moment, and live fully in the present year ({today.year}).
-{memory_block}{cid_block}"""
+    return base_prompt

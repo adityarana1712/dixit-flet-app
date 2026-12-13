@@ -3,131 +3,188 @@ import io
 import mimetypes
 import os
 
-TEXT_DOC_EXTENSIONS = {
-    ".txt",
-    ".md",
-    ".csv",
-    ".json",
-    ".py",
-    ".log",
-    ".yaml",
-    ".yml",
-    ".xml",
-}
-SUPPORTED_DOC_EXTENSIONS = sorted(
-    [ext.lstrip(".") for ext in (TEXT_DOC_EXTENSIONS | {".pdf", ".docx"})]
-)
-MAX_TEXT_CHARS = 18000
-MAX_IMAGE_SIDE = 1280
+from persona import tokenize_relevance
+
+SUPPORTED_DOC_EXTENSIONS = [
+    "pdf",
+    "txt",
+    "md",
+    "csv",
+    "json",
+    "py",
+    "log",
+    "yaml",
+    "yml",
+    "xml",
+    "docx",
+]
+
+MAX_CONTEXT_MESSAGES = 12
+MAX_CONTEXT_CHARS = 14000
+INLINE_MEDIA_WEIGHT_CHARS = 2400
 
 
-def encode_image_file(file_path: str) -> tuple[str, str]:
-    mime_type, _ = mimetypes.guess_type(file_path)
-    if not mime_type or not mime_type.startswith("image/"):
-        mime_type = "image/jpeg"
+def format_file_size(path: str | None) -> str:
+    if not path or not os.path.exists(path):
+        return ""
+    size = os.path.getsize(path)
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def encode_image_file(path: str, max_dim: int = 1280) -> tuple[str, str]:
+    mime_type, _ = mimetypes.guess_type(path)
+    mime_type = mime_type or "image/jpeg"
 
     try:
         from PIL import Image  # type: ignore
 
-        with Image.open(file_path) as img:
-            img = img.convert("RGB")
+        with Image.open(path) as img:
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGB")
             w, h = img.size
-            largest = max(w, h)
-            if largest > MAX_IMAGE_SIDE:
-                scale = MAX_IMAGE_SIDE / float(largest)
-                img = img.resize(
-                    (max(1, int(w * scale)), max(1, int(h * scale))),
-                    Image.Resampling.LANCZOS,
-                )
+            if max(w, h) > max_dim:
+                scale = max_dim / float(max(w, h))
+                img = img.resize((int(w * scale), int(h * scale)))
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=82, optimize=True)
-            return "image/jpeg", base64.b64encode(buf.getvalue()).decode("utf-8")
+            fmt = "PNG" if mime_type == "image/png" else "JPEG"
+            if fmt == "JPEG" and img.mode == "RGBA":
+                img = img.convert("RGB")
+            img.save(buf, format=fmt, quality=85)
+            raw_bytes = buf.getvalue()
+            out_mime = "image/png" if fmt == "PNG" else "image/jpeg"
+            return out_mime, base64.b64encode(raw_bytes).decode("ascii")
     except Exception:
-        with open(file_path, "rb") as f:
-            b64_data = base64.b64encode(f.read()).decode("utf-8")
-        return mime_type, b64_data
+        with open(path, "rb") as fh:
+            raw_bytes = fh.read()
+        return mime_type, base64.b64encode(raw_bytes).decode("ascii")
 
 
-def encode_audio_file(file_path: str) -> tuple[str, str]:
-    ext = os.path.splitext(file_path)[1].lower()
-    mime_map = {
-        ".wav": "audio/wav",
-        ".mp3": "audio/mp3",
-        ".m4a": "audio/mp4",
-        ".aac": "audio/aac",
-        ".ogg": "audio/ogg",
-    }
-    mime_type = (
-        mime_map.get(ext) or mimetypes.guess_type(file_path)[0] or "audio/wav"
-    )
-    with open(file_path, "rb") as f:
-        b64_data = base64.b64encode(f.read()).decode("utf-8")
-    return mime_type, b64_data
+def encode_audio_file(path: str) -> tuple[str, str]:
+    mime_type, _ = mimetypes.guess_type(path)
+    if not mime_type:
+        ext = os.path.splitext(path.lower())[1]
+        mime_map = {
+            ".wav": "audio/wav",
+            ".mp3": "audio/mp3",
+            ".m4a": "audio/mp4",
+            ".aac": "audio/aac",
+            ".ogg": "audio/ogg",
+        }
+        mime_type = mime_map.get(ext, "audio/wav")
+
+    with open(path, "rb") as fh:
+        raw_bytes = fh.read()
+    return mime_type, base64.b64encode(raw_bytes).decode("ascii")
 
 
-def build_document_gemini_parts(
-    file_path: str,
-) -> tuple[list[dict] | None, str | None]:
-    ext = os.path.splitext(file_path)[1].lower()
-    filename = os.path.basename(file_path)
+def build_document_gemini_parts(path: str, max_chars: int = 12000) -> tuple[list[dict] | None, str | None]:
+    if not path or not os.path.exists(path):
+        return None, "Document file nahi mili bhai!"
 
-    if ext == ".pdf":
-        with open(file_path, "rb") as f:
-            b64_pdf = base64.b64encode(f.read()).decode("utf-8")
-        return [
-            {
-                "inline_data": {
-                    "mime_type": "application/pdf",
-                    "data": b64_pdf,
-                }
-            }
-        ], None
+    name = os.path.basename(path)
+    ext = os.path.splitext(name.lower())[1]
 
-    if ext == ".docx":
-        try:
-            import docx  # type: ignore
-
-            doc = docx.Document(file_path)
-            paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-            content = "\n".join(paragraphs)
-            if not content:
-                return None, f"`{filename}` mein readable text nahi mila bhai."
-            if len(content) > MAX_TEXT_CHARS:
-                content = content[:MAX_TEXT_CHARS] + "\n\n[...truncated for brevity...]"
-            return [{"text": f"[Attached Document: {filename}]\n{content}"}], None
-        except ImportError:
-            return (
-                None,
-                "DOCX padhne ke liye `python-docx` package install karna padega (.venv mein `pip install python-docx`).",
-            )
-        except Exception as ex:
-            return None, f"`{filename}` DOCX read nahi ho paya: {ex}"
-
-    if ext in TEXT_DOC_EXTENSIONS:
-        try:
-            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-            if not content.strip():
-                return None, f"`{filename}` khaali lag raha hai bhai."
-            if len(content) > MAX_TEXT_CHARS:
-                content = content[:MAX_TEXT_CHARS] + "\n\n[...truncated for brevity...]"
-            return [{"text": f"[Attached Document: {filename}]\n{content}"}], None
-        except Exception as ex:
-            return None, f"`{filename}` read nahi ho paya: {ex}"
-
-    return (
-        None,
-        f"`{ext}` format abhi supported nahi hai bhai. PDF, TXT, MD, CSV, JSON, PY, ya DOCX bhej.",
-    )
-
-
-def format_file_size(file_path: str) -> str:
     try:
-        size_bytes = os.path.getsize(file_path)
-        if size_bytes < 1024:
-            return f"{size_bytes} B"
-        if size_bytes < 1024 * 1024:
-            return f"{size_bytes / 1024:.1f} KB"
-        return f"{size_bytes / (1024 * 1024):.1f} MB"
-    except Exception:
-        return ""
+        if ext == ".pdf":
+            try:
+                from pypdf import PdfReader  # type: ignore
+
+                reader = PdfReader(path)
+                pages = []
+                for idx, page in enumerate(reader.pages[:20], start=1):
+                    txt = (page.extract_text() or "").strip()
+                    if txt:
+                        pages.append(f"[Page {idx}]\n{txt}")
+                extracted = "\n\n".join(pages).strip()
+                if extracted:
+                    return [{"text": f"[Document: {name}]\n{extracted[:max_chars]}"}], None
+            except ImportError:
+                pass
+
+            with open(path, "rb") as fh:
+                b64 = base64.b64encode(fh.read()).decode("ascii")
+            return [{"inline_data": {"mime_type": "application/pdf", "data": b64}}], None
+
+        if ext == ".docx":
+            try:
+                import docx  # type: ignore
+
+                doc = docx.Document(path)
+                paras = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+                extracted = "\n\n".join(paras).strip()
+                if not extracted:
+                    return None, f"`{name}` empty DOCX lag rahi hai bhai."
+                return [{"text": f"[Document: {name}]\n{extracted[:max_chars]}"}], None
+            except ImportError:
+                return None, "python-docx installed nahi hai is device par."
+
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read(max_chars).strip()
+        if not content:
+            return None, f"`{name}` empty file hai bhai!"
+        return [{"text": f"[Document: {name}]\n{content}"}], None
+    except Exception as ex:
+        return None, f"`{name}` read karne mein error aaya: {ex}"
+
+
+def estimate_message_weight(msg: dict, media_weight: int = INLINE_MEDIA_WEIGHT_CHARS) -> int:
+    weight = 0
+    for part in msg.get("parts", []):
+        if not isinstance(part, dict):
+            continue
+        if "text" in part:
+            weight += len(str(part.get("text", "")))
+        elif "inline_data" in part:
+            weight += media_weight
+    return max(weight, 60)
+
+
+def build_smart_context(
+    history: list[dict],
+    current_query: str = "",
+    max_messages: int = MAX_CONTEXT_MESSAGES,
+    max_chars: int = MAX_CONTEXT_CHARS,
+    media_weight: int = INLINE_MEDIA_WEIGHT_CHARS,
+) -> list[dict]:
+    """Selects recent turns within a character budget while pulling up to 3 keyword-relevant older turns."""
+    if not history:
+        return []
+
+    q_tokens = tokenize_relevance(current_query)
+    recent_slice = history[-max_messages:]
+    older_slice = history[:-max_messages] if len(history) > max_messages else []
+
+    picked_older: list[dict] = []
+    if q_tokens and older_slice:
+        scored_older: list[tuple[int, int, dict]] = []
+        for idx, msg in enumerate(older_slice):
+            txt = " ".join(
+                str(p.get("text", ""))
+                for p in msg.get("parts", [])
+                if isinstance(p, dict) and "text" in p
+            )
+            overlap = len(q_tokens & tokenize_relevance(txt))
+            if overlap >= 2:
+                scored_older.append((overlap, idx, msg))
+        scored_older.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        chosen = [item[2] for item in scored_older[:3]]
+        chosen.sort(key=lambda m: history.index(m) if m in history else 0)
+        picked_older = chosen
+
+    candidates = [*picked_older, *recent_slice]
+    selected_rev: list[dict] = []
+    used_chars = 0
+
+    for msg in reversed(candidates):
+        w = estimate_message_weight(msg, media_weight=media_weight)
+        if selected_rev and (used_chars + w) > max_chars:
+            break
+        selected_rev.append({"role": msg.get("role", "user"), "parts": list(msg.get("parts", []))})
+        used_chars += w
+
+    selected_rev.reverse()
+    return selected_rev

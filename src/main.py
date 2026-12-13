@@ -11,23 +11,30 @@ import requests
 from media import (
     SUPPORTED_DOC_EXTENSIONS,
     build_document_gemini_parts,
+    build_smart_context,
     encode_audio_file,
     encode_image_file,
     format_file_size,
 )
 from persona import (
     MAX_MEMORIES,
+    REPLY_LENSES,
     STARTER_GREETING,
-    VIBE_CHIPS,
+    apply_reply_lens,
     current_date_iso,
     current_timestamp,
     format_chat_day_label,
     get_ambient_status,
+    get_contextual_starters,
     get_dynamic_system_prompt,
 )
 from storage import (
+    cleanup_voice_recordings,
+    compute_session_stats,
+    detect_memory_suggestion,
     export_backup_json,
     format_memory_snippet,
+    format_transcript_markdown,
     get_session,
     import_backup_json,
     load_api_key,
@@ -35,14 +42,16 @@ from storage import (
     load_memories,
     load_saved_device_key,
     new_voice_note_path,
+    repair_mojibake,
     reset_session,
+    sanitize_history_entries,
     save_device_key,
     save_history,
     save_memories,
+    save_transcript_markdown_file,
 )
 
 MAX_ATTACHMENTS = 15
-MAX_CONTEXT_MESSAGES = 10
 MAX_BUBBLE_WIDTH = 310
 LAST_ITEM_KEY = "last_chat_item"
 
@@ -52,73 +61,62 @@ MODELS = [
     "gemini-3.6-flash",
 ]
 
-MEMORY_TRIGGER_PHRASES = (
-    "i like",
-    "i love",
-    "i hate",
-    "i prefer",
-    "i am ",
-    "i'm ",
-    "my goal",
-    "my plan",
-    "remember ",
-    "mera ",
-    "meri ",
-    "mujhe ",
-    "main ",
-    "mai ",
-)
 
+class StreamTelemetryHUD:
+    """Tracks TTFC (time to first chunk), stream speed, and character/token estimate during SSE streaming."""
 
-def repair_mojibake(text: str) -> str:
-    if not text:
-        return text
-    if any(ch in text for ch in ("Ã", "â", "ð", "Â", "\ufffd")):
-        try:
-            repaired = text.encode("cp1252").decode("utf-8")
-            if repaired:
-                return repaired
-        except Exception:
-            pass
-    return text
+    def __init__(self):
+        self.model_name: str = ""
+        self.start_ts: float = 0.0
+        self.first_chunk_ts: float | None = None
+        self.char_count: int = 0
 
+        self.badge_text = ft.Text(
+            "",
+            size=10.5,
+            weight=ft.FontWeight.W_500,
+            color=ft.Colors.ON_SURFACE_VARIANT,
+        )
+        self.container = ft.Container(
+            visible=False,
+            padding=ft.Padding(left=10, right=10, top=4, bottom=4),
+            border_radius=12,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)),
+            content=ft.Row(
+                spacing=6,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(ft.Icons.BOLT_ROUNDED, size=13, color=ft.Colors.AMBER),
+                    self.badge_text,
+                ],
+            ),
+        )
 
-def sanitize_history_entries(raw_history: list) -> list:
-    cleaned = []
-    for msg in raw_history or []:
-        if not isinstance(msg, dict):
-            continue
-        role = msg.get("role", "user")
-        new_parts = []
-        for part in msg.get("parts", []):
-            if not isinstance(part, dict):
-                continue
-            if "text" in part:
-                p_copy = dict(part)
-                p_copy["text"] = repair_mojibake(str(part["text"]))
-                new_parts.append(p_copy)
-            else:
-                new_parts.append(part)
-        entry = {
-            "role": role,
-            "parts": new_parts,
-        }
-        if msg.get("timestamp"):
-            entry["timestamp"] = msg["timestamp"]
-        if msg.get("date"):
-            entry["date"] = msg["date"]
-        cleaned.append(entry)
-    return cleaned
+    def start(self, model_name: str):
+        self.model_name = model_name
+        self.start_ts = time.perf_counter()
+        self.first_chunk_ts = None
+        self.char_count = 0
+        self.badge_text.value = f"{model_name} • connecting..."
+        self.container.visible = True
 
+    def on_text_update(self, current_text: str):
+        now = time.perf_counter()
+        if self.first_chunk_ts is None and current_text:
+            self.first_chunk_ts = now
+        self.char_count = len(current_text or "")
+        ttfc_ms = int(((self.first_chunk_ts or now) - self.start_ts) * 1000)
+        elapsed_s = max(now - (self.first_chunk_ts or self.start_ts), 0.05)
+        cps = int(self.char_count / elapsed_s)
+        approx_tokens = max(1, self.char_count // 4)
+        self.badge_text.value = (
+            f"{self.model_name} • TTFC {ttfc_ms}ms • ~{approx_tokens} tok • {cps} c/s"
+        )
 
-def detect_memory_suggestion(user_text: str) -> str | None:
-    txt = (user_text or "").strip()
-    if len(txt) < 10 or len(txt) > 220:
-        return None
-    lowered = txt.lower()
-    if any(phrase in lowered for phrase in MEMORY_TRIGGER_PHRASES):
-        return format_memory_snippet(txt, limit=130)
-    return None
+    def finish(self):
+        self.container.visible = False
 
 
 def make_bubble_radius(is_user: bool):
@@ -182,31 +180,6 @@ def speak_text_async(text: str):
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def build_api_contents(history: list) -> list:
-    recent = history[-MAX_CONTEXT_MESSAGES:]
-    return [
-        {"role": msg.get("role", "user"), "parts": list(msg.get("parts", []))}
-        for msg in recent
-    ]
-
-
-def cleanup_voice_recordings():
-    try:
-        sample_path = new_voice_note_path()
-        storage_dir = os.path.dirname(sample_path)
-        if not storage_dir or not os.path.isdir(storage_dir):
-            return
-        for fname in os.listdir(storage_dir):
-            if fname.startswith("dixit_voice_") and fname.endswith(".wav"):
-                fpath = os.path.join(storage_dir, fname)
-                try:
-                    os.remove(fpath)
-                except OSError:
-                    pass
-    except Exception:
-        pass
-
-
 def main(page: ft.Page):
     page.title = "Dixit"
     page.theme_mode = ft.ThemeMode.SYSTEM
@@ -215,17 +188,32 @@ def main(page: ft.Page):
     chat_history = sanitize_history_entries(load_history())
     memories = [repair_mojibake(m) for m in load_memories()]
     cid_mode_state = {"active": False}
+    active_lens_state = {"key": "Normal"}
     recording_state = {"active": False, "path": None, "seconds": 0, "stop_event": None}
     stream_control = {"cancel_event": None, "active": False}
     drawer_state = {"open": False}
-    chat_search_state = {"open": False, "query": ""}
+    chat_search_state = {
+        "open": False,
+        "query": "",
+        "match_keys": [],
+        "current_idx": -1,
+    }
     suggested_memory_state = {"note": None}
     last_rendered_day = {"label": None}
     last_request_cache: dict = {}
     active_audio_players: list = []
-    current_audio_state: dict = {"player": None, "playing": False, "btn": None}
+    current_audio_state: dict = {
+        "player": None,
+        "playing": False,
+        "play_btn": None,
+        "stop_btn": None,
+        "subtitle_ctrl": None,
+        "default_subtitle": "",
+    }
     attachments: list[dict] = []
     user_is_scrolled_up = {"flag": False}
+
+    telemetry_hud = StreamTelemetryHUD()
 
     clipboard_service = None
     try:
@@ -266,18 +254,33 @@ def main(page: ft.Page):
         else:
             show_snack("Copy supported nahi hai is environment mein.", duration=1600)
 
-    def pause_any_active_audio():
+    def stop_any_active_audio(reset_position: bool = True):
         prev_player = current_audio_state.get("player")
-        prev_btn = current_audio_state.get("btn")
-        if prev_player is not None and current_audio_state.get("playing"):
+        prev_play_btn = current_audio_state.get("play_btn")
+        prev_stop_btn = current_audio_state.get("stop_btn")
+        prev_sub = current_audio_state.get("subtitle_ctrl")
+        default_sub = current_audio_state.get("default_subtitle", "")
+
+        if prev_player is not None:
             try:
-                prev_player.pause()
+                if reset_position and hasattr(prev_player, "release"):
+                    prev_player.release()
+                else:
+                    prev_player.pause()
             except Exception:
                 pass
-        if prev_btn is not None:
-            prev_btn.icon = ft.Icons.PLAY_ARROW_ROUNDED
+        if prev_play_btn is not None:
+            prev_play_btn.icon = ft.Icons.PLAY_ARROW_ROUNDED
+        if prev_stop_btn is not None:
+            prev_stop_btn.visible = False
+        if prev_sub is not None and default_sub:
+            prev_sub.value = default_sub
+
         current_audio_state["playing"] = False
-        current_audio_state["btn"] = None
+        current_audio_state["play_btn"] = None
+        current_audio_state["stop_btn"] = None
+        current_audio_state["subtitle_ctrl"] = None
+        current_audio_state["default_subtitle"] = ""
 
     status_text = ft.Text(
         get_ambient_status(),
@@ -307,7 +310,7 @@ def main(page: ft.Page):
     )
 
     def sync_header_state(custom_subtitle: str | None = None):
-        is_cid = cid_mode_state["active"]
+        is_cid = cid_mode_state["active"] or active_lens_state["key"] == "CID Dossier"
         cid_badge.visible = is_cid
         if custom_subtitle:
             status_text.value = custom_subtitle
@@ -608,12 +611,20 @@ def main(page: ft.Page):
         memory_dialog.open = True
         page.update()
 
-    # --- Transcript Export Dialog ---
+    # --- Transcript Export Dialog + Session Snapshot Card ---
+    snapshot_row = ft.Row(alignment=ft.MainAxisAlignment.SPACE_AROUND, controls=[])
+    session_snapshot_card = ft.Container(
+        padding=10,
+        border_radius=12,
+        bgcolor=ft.Colors.SURFACE_CONTAINER,
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)),
+        content=snapshot_row,
+    )
     transcript_field = ft.TextField(
         label="Chat Transcript (Markdown)",
         multiline=True,
-        min_lines=6,
-        max_lines=10,
+        min_lines=5,
+        max_lines=9,
         read_only=True,
         text_size=11.5,
     )
@@ -625,33 +636,47 @@ def main(page: ft.Page):
     def copy_transcript(e=None):
         copy_to_clipboard(transcript_field.value or "")
 
+    def save_transcript_file_action(e=None):
+        if not chat_history:
+            show_snack("Export karne ke liye abhi koi chat nahi hai bhai.")
+            return
+        try:
+            saved_path = save_transcript_markdown_file(chat_history)
+            show_snack(f"Saved: {os.path.basename(saved_path)} 📄", duration=2600)
+        except Exception as ex:
+            show_snack(f"File save failed: {ex}", duration=2400)
+
     transcript_dialog = ft.AlertDialog(
         modal=False,
-        title=ft.Text("Export Chat Transcript"),
-        content=ft.Container(width=340, content=transcript_field),
+        title=ft.Text("Session Snapshot & Export"),
+        content=ft.Container(
+            width=340,
+            content=ft.Column(
+                tight=True,
+                spacing=8,
+                controls=[
+                    session_snapshot_card,
+                    transcript_field,
+                ],
+            ),
+        ),
         actions=[
             ft.TextButton("Close", on_click=close_transcript_dialog),
+            ft.TextButton("Save .md", on_click=save_transcript_file_action),
             ft.Button("Copy All", on_click=copy_transcript),
         ],
     )
     page.overlay.append(transcript_dialog)
 
     def open_transcript_dialog(e=None):
-        lines = ["# Dixit Chat Transcript", ""]
-        for msg in chat_history:
-            who = "You" if msg.get("role") == "user" else "Dikshu"
-            ts = msg.get("timestamp", "")
-            dt = msg.get("date", "")
-            body = " ".join(
-                repair_mojibake(str(p.get("text", "")))
-                for p in msg.get("parts", [])
-                if isinstance(p, dict) and "text" in p
-            ).strip()
-            if body:
-                meta = f" ({dt} {ts})".strip()
-                lines.append(f"**{who}**{meta}: {body}")
-                lines.append("")
-        transcript_field.value = "\n".join(lines).strip()
+        stats = compute_session_stats(chat_history, memories)
+        snapshot_row.controls = [
+            ft.Text(f"You: {stats['user_messages']}", size=11.5, weight=ft.FontWeight.W_600),
+            ft.Text(f"Dikshu: {stats['bot_messages']}", size=11.5, weight=ft.FontWeight.W_600),
+            ft.Text(f"Mem: {stats['memory_count']}", size=11.5, weight=ft.FontWeight.W_600),
+            ft.Text(f"Lens: {active_lens_state['key']}", size=11.5, weight=ft.FontWeight.W_600),
+        ]
+        transcript_field.value = format_transcript_markdown(chat_history)
         transcript_dialog.open = True
         page.update()
 
@@ -672,7 +697,7 @@ def main(page: ft.Page):
             pass
         try:
             if chat_list.controls:
-                chat_list.controls[-1].key = LAST_ITEM_KEY
+                assign_last_item_key()
                 await chat_list.scroll_to(key=LAST_ITEM_KEY, duration=150)
             else:
                 await chat_list.scroll_to(offset=-1, duration=150)
@@ -691,7 +716,7 @@ def main(page: ft.Page):
         scroll_down_btn.visible = False
         try:
             if chat_list.controls:
-                chat_list.controls[-1].key = LAST_ITEM_KEY
+                assign_last_item_key()
                 await chat_list.scroll_to(key=LAST_ITEM_KEY, duration=0)
             else:
                 await chat_list.scroll_to(offset=-1, duration=0)
@@ -778,7 +803,7 @@ def main(page: ft.Page):
                                     size=14,
                                 ),
                                 ft.Text(
-                                    "Tap a vibe below or drop a photo, doc, or voice note.",
+                                    "Pick a reply lens or drop a photo, doc, or voice note.",
                                     size=11.5,
                                     color=ft.Colors.ON_SURFACE_VARIANT,
                                 ),
@@ -790,21 +815,66 @@ def main(page: ft.Page):
         ),
     )
 
-    # --- In-Chat Search Bar + Match Count ---
+    # --- In-Chat Search Bar + Match Highlight & Jump-to-Match (▲ / ▼) ---
     chat_search_count_text = ft.Text(
         "",
         size=11,
         color=ft.Colors.ON_SURFACE_VARIANT,
     )
+
+    async def jump_to_search_match(delta: int):
+        keys = chat_search_state["match_keys"]
+        if not keys:
+            return
+        total = len(keys)
+        next_idx = (chat_search_state["current_idx"] + delta) % total
+        chat_search_state["current_idx"] = next_idx
+        target_key = keys[next_idx]
+        chat_search_count_text.value = f"{next_idx + 1}/{total}"
+
+        for ctrl in chat_list.controls:
+            k = getattr(ctrl, "key", None)
+            if isinstance(k, str) and k.startswith("search_match_"):
+                box = ctrl.controls[0] if getattr(ctrl, "controls", None) else None
+                if isinstance(box, ft.Container):
+                    is_active = k == target_key
+                    box.border = ft.Border.all(
+                        2 if is_active else 1.5,
+                        ft.Colors.AMBER if is_active else ft.Colors.with_opacity(0.65, ft.Colors.PRIMARY),
+                    )
+        page.update()
+        try:
+            await chat_list.scroll_to(key=target_key, duration=180)
+        except Exception:
+            pass
+
+    prev_match_btn = ft.IconButton(
+        icon=ft.Icons.KEYBOARD_ARROW_UP_ROUNDED,
+        icon_size=18,
+        tooltip="Previous match",
+        style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+        on_click=lambda e: page.run_task(jump_to_search_match, -1),
+    )
+    next_match_btn = ft.IconButton(
+        icon=ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED,
+        icon_size=18,
+        tooltip="Next match",
+        style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+        on_click=lambda e: page.run_task(jump_to_search_match, 1),
+    )
+
+    def on_search_query_changed(e):
+        chat_search_state["query"] = (e.control.value or "").strip().lower()
+        render_saved_chat()
+        page.update()
+        if chat_search_state["match_keys"]:
+            page.run_task(jump_to_search_match, 0)
+
     chat_search_field = ft.TextField(
         hint_text="Search in chat...",
         dense=True,
         expand=True,
-        on_change=lambda e: (
-            chat_search_state.update({"query": (e.control.value or "").strip().lower()}),
-            render_saved_chat(),
-            page.update(),
-        ),
+        on_change=on_search_query_changed,
     )
 
     def toggle_chat_search(e=None):
@@ -812,6 +882,8 @@ def main(page: ft.Page):
         chat_search_bar.visible = chat_search_state["open"]
         if not chat_search_state["open"]:
             chat_search_state["query"] = ""
+            chat_search_state["match_keys"] = []
+            chat_search_state["current_idx"] = -1
             chat_search_field.value = ""
             chat_search_count_text.value = ""
             user_is_scrolled_up["flag"] = False
@@ -827,12 +899,14 @@ def main(page: ft.Page):
             bottom=ft.BorderSide(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE))
         ),
         content=ft.Row(
-            spacing=6,
+            spacing=4,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
                 ft.Icon(ft.Icons.SEARCH_ROUNDED, size=18, color=ft.Colors.ON_SURFACE_VARIANT),
                 chat_search_field,
                 chat_search_count_text,
+                prev_match_btn,
+                next_match_btn,
                 ft.IconButton(
                     icon=ft.Icons.CLOSE_ROUNDED,
                     icon_size=18,
@@ -904,7 +978,39 @@ def main(page: ft.Page):
         ),
     )
 
-    # --- Attachments, Drawer & Composer Controls ---
+    # --- Multi-Lens Selector Row, Vibe Row, Attachments & Composer Controls ---
+    lens_row = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO, controls=[])
+
+    def select_reply_lens(lens_key: str):
+        active_lens_state["key"] = lens_key
+        cid_mode_state["active"] = lens_key == "CID Dossier"
+        refresh_lens_row()
+        sync_header_state()
+        page.update()
+
+    def refresh_lens_row():
+        lens_row.controls.clear()
+        for key, short_label, _ in REPLY_LENSES:
+            is_selected = active_lens_state["key"] == key
+            lens_row.controls.append(
+                ft.Container(
+                    padding=ft.Padding(left=10, right=10, top=5, bottom=5),
+                    border_radius=14,
+                    bgcolor=ft.Colors.PRIMARY_CONTAINER if is_selected else ft.Colors.SURFACE_CONTAINER,
+                    border=ft.Border.all(
+                        1,
+                        ft.Colors.PRIMARY if is_selected else ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE),
+                    ),
+                    on_click=lambda e, k=key: select_reply_lens(k),
+                    content=ft.Text(
+                        short_label,
+                        size=11,
+                        weight=ft.FontWeight.W_600 if is_selected else ft.FontWeight.NORMAL,
+                        color=ft.Colors.ON_PRIMARY_CONTAINER if is_selected else ft.Colors.ON_SURFACE,
+                    ),
+                )
+            )
+
     preview_items_row = ft.Row(
         spacing=8,
         scroll=ft.ScrollMode.AUTO,
@@ -1184,7 +1290,7 @@ def main(page: ft.Page):
 
         try:
             if not recording_state["active"]:
-                pause_any_active_audio()
+                stop_any_active_audio(reset_position=True)
                 rec_path = new_voice_note_path()
                 await audio_recorder.start_recording(output_path=rec_path)
                 stop_ev = threading.Event()
@@ -1360,12 +1466,19 @@ def main(page: ft.Page):
         content_control: ft.Control,
         is_user: bool,
         is_cid_case: bool = False,
+        is_search_match: bool = False,
+        row_key: str | None = None,
     ) -> ft.Row:
-        border_color = (
-            ft.Colors.with_opacity(0.55, ft.Colors.AMBER)
-            if (is_cid_case and not is_user)
-            else ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)
-        )
+        if is_search_match:
+            border_width = 1.5
+            border_color = ft.Colors.with_opacity(0.7, ft.Colors.PRIMARY)
+        elif is_cid_case and not is_user:
+            border_width = 1
+            border_color = ft.Colors.with_opacity(0.55, ft.Colors.AMBER)
+        else:
+            border_width = 1
+            border_color = ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)
+
         bubble_bg = (
             ft.Colors.PRIMARY
             if is_user
@@ -1376,13 +1489,14 @@ def main(page: ft.Page):
             )
         )
         return ft.Row(
+            key=row_key,
             alignment=ft.MainAxisAlignment.END if is_user else ft.MainAxisAlignment.START,
             controls=[
                 ft.Container(
                     content=content_control,
                     bgcolor=None if (is_user and user_gradient) else bubble_bg,
                     gradient=user_gradient if is_user else None,
-                    border=ft.Border.all(1, border_color),
+                    border=ft.Border.all(border_width, border_color),
                     padding=ft.Padding(left=13, right=13, top=10, bottom=7),
                     border_radius=make_bubble_radius(is_user),
                     width=MAX_BUBBLE_WIDTH,
@@ -1432,9 +1546,14 @@ def main(page: ft.Page):
 
     def build_audio_card(audio_name: str, audio_path: str | None, fg_color) -> ft.Container:
         size_str = format_file_size(audio_path) if audio_path else ""
-        subtitle = f"Voice Note • {size_str}" if size_str else "Voice Note"
+        default_sub = f"Voice Note • {size_str}" if size_str else "Voice Note"
         can_play = bool(audio_path and os.path.exists(audio_path) and hasattr(ft, "Audio"))
 
+        subtitle_ctrl = ft.Text(
+            default_sub,
+            color=ft.Colors.with_opacity(0.8, fg_color),
+            size=11,
+        )
         play_btn = ft.IconButton(
             icon=ft.Icons.PLAY_ARROW_ROUNDED if can_play else ft.Icons.GRAPHIC_EQ_ROUNDED,
             icon_color=fg_color,
@@ -1442,9 +1561,41 @@ def main(page: ft.Page):
             tooltip="Play / Pause Voice Note" if can_play else "Voice Note",
             style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
         )
+        stop_btn = ft.IconButton(
+            visible=False,
+            icon=ft.Icons.STOP_ROUNDED,
+            icon_color=fg_color,
+            icon_size=19,
+            tooltip="Stop Voice Note",
+            style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+        )
 
         if can_play:
             card_state = {"player": None, "playing": False}
+
+            def _reset_card_ui():
+                card_state["playing"] = False
+                play_btn.icon = ft.Icons.PLAY_ARROW_ROUNDED
+                stop_btn.visible = False
+                subtitle_ctrl.value = default_sub
+
+            def stop_this_audio(e=None):
+                try:
+                    if card_state["player"] is not None:
+                        if hasattr(card_state["player"], "release"):
+                            card_state["player"].release()
+                        else:
+                            card_state["player"].pause()
+                except Exception:
+                    pass
+                _reset_card_ui()
+                if current_audio_state.get("player") is card_state.get("player"):
+                    current_audio_state["playing"] = False
+                    current_audio_state["play_btn"] = None
+                    current_audio_state["stop_btn"] = None
+                    current_audio_state["subtitle_ctrl"] = None
+                    current_audio_state["default_subtitle"] = ""
+                page.update()
 
             def toggle_play(e):
                 try:
@@ -1453,7 +1604,7 @@ def main(page: ft.Page):
                         and current_audio_state.get("player") is card_state.get("player")
                     )
                     if not is_same_active:
-                        pause_any_active_audio()
+                        stop_any_active_audio(reset_position=True)
 
                     if card_state["player"] is None:
                         player = ft.Audio(
@@ -1466,23 +1617,34 @@ def main(page: ft.Page):
                         page.services.append(player)
                         card_state["playing"] = True
                         play_btn.icon = ft.Icons.PAUSE_ROUNDED
+                        stop_btn.visible = True
+                        subtitle_ctrl.value = "Playing..."
                         current_audio_state["player"] = player
                         current_audio_state["playing"] = True
-                        current_audio_state["btn"] = play_btn
+                        current_audio_state["play_btn"] = play_btn
+                        current_audio_state["stop_btn"] = stop_btn
+                        current_audio_state["subtitle_ctrl"] = subtitle_ctrl
+                        current_audio_state["default_subtitle"] = default_sub
                         page.update()
                     elif card_state["playing"]:
                         card_state["player"].pause()
                         card_state["playing"] = False
                         play_btn.icon = ft.Icons.PLAY_ARROW_ROUNDED
+                        subtitle_ctrl.value = f"Paused • {default_sub}"
                         current_audio_state["playing"] = False
                         page.update()
                     else:
                         card_state["player"].resume()
                         card_state["playing"] = True
                         play_btn.icon = ft.Icons.PAUSE_ROUNDED
+                        stop_btn.visible = True
+                        subtitle_ctrl.value = "Playing..."
                         current_audio_state["player"] = card_state["player"]
                         current_audio_state["playing"] = True
-                        current_audio_state["btn"] = play_btn
+                        current_audio_state["play_btn"] = play_btn
+                        current_audio_state["stop_btn"] = stop_btn
+                        current_audio_state["subtitle_ctrl"] = subtitle_ctrl
+                        current_audio_state["default_subtitle"] = default_sub
                         page.update()
                 except Exception:
                     show_snack("Audio play nahi ho paya is device par.")
@@ -1490,27 +1652,31 @@ def main(page: ft.Page):
             def _on_state(state_str):
                 st = str(state_str).lower()
                 if st == "completed":
-                    card_state["playing"] = False
-                    play_btn.icon = ft.Icons.PLAY_ARROW_ROUNDED
+                    _reset_card_ui()
                     if current_audio_state.get("player") is card_state.get("player"):
                         current_audio_state["playing"] = False
-                        current_audio_state["btn"] = None
+                        current_audio_state["play_btn"] = None
+                        current_audio_state["stop_btn"] = None
+                        current_audio_state["subtitle_ctrl"] = None
+                        current_audio_state["default_subtitle"] = ""
                     try:
                         page.update()
                     except Exception:
                         pass
 
             play_btn.on_click = toggle_play
+            stop_btn.on_click = stop_this_audio
 
         return ft.Container(
             padding=10,
             border_radius=12,
             bgcolor=ft.Colors.with_opacity(0.14, fg_color),
             content=ft.Row(
-                spacing=8,
+                spacing=6,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 controls=[
                     play_btn,
+                    stop_btn,
                     ft.Column(
                         spacing=2,
                         tight=True,
@@ -1524,11 +1690,7 @@ def main(page: ft.Page):
                                 max_lines=1,
                                 overflow=ft.TextOverflow.ELLIPSIS,
                             ),
-                            ft.Text(
-                                subtitle,
-                                color=ft.Colors.with_opacity(0.8, fg_color),
-                                size=11,
-                            ),
+                            subtitle_ctrl,
                         ],
                     ),
                 ],
@@ -1566,6 +1728,8 @@ def main(page: ft.Page):
         date_iso: str | None = None,
         is_cid_case: bool = False,
         is_error_reply: bool = False,
+        is_search_match: bool = False,
+        row_key: str | None = None,
     ):
         clean_text = repair_mojibake(text)
         maybe_add_day_divider(date_iso)
@@ -1654,9 +1818,16 @@ def main(page: ft.Page):
             else items[0]
         )
         chat_list.controls.append(
-            build_bubble_row(bubble_content, is_user, is_cid_case=is_cid_case)
+            build_bubble_row(
+                bubble_content,
+                is_user,
+                is_cid_case=is_cid_case,
+                is_search_match=is_search_match,
+                row_key=row_key,
+            )
         )
-        assign_last_item_key()
+        if not row_key:
+            assign_last_item_key()
         return txt_control
 
     def stop_active_stream(e=None):
@@ -1733,6 +1904,7 @@ def main(page: ft.Page):
 
         def update_streaming_text(partial_text: str, is_cid: bool = False):
             clean_partial = repair_mojibake(partial_text)
+            telemetry_hud.on_text_update(clean_partial)
             if not stream_state["started"]:
                 stream_state["started"] = True
                 txt_ctrl = ft.Text(
@@ -1788,6 +1960,7 @@ def main(page: ft.Page):
             clean_final = repair_mojibake(final_text)
             stop_event.set()
             stream_state["started"] = True
+            telemetry_hud.finish()
             sync_header_state()
             reply_ts = ts_str or current_timestamp()
             txt_control = (
@@ -1842,18 +2015,19 @@ def main(page: ft.Page):
         chat_list.controls.clear()
         last_rendered_day["label"] = None
         search_q = chat_search_state["query"]
+        chat_search_state["match_keys"] = []
+        chat_search_state["current_idx"] = -1
+
         first_saved_date = next(
             (m.get("date") for m in chat_history if m.get("date")),
             current_date_iso(),
         )
         if not chat_history and not search_q:
             chat_list.controls.append(hero_intro_card)
-        if not search_q:
-            chat_search_count_text.value = ""
-            add_bubble(STARTER_GREETING, is_user=False, date_iso=first_saved_date)
+        add_bubble(STARTER_GREETING, is_user=False, date_iso=first_saved_date)
 
-        match_count = 0
-        for msg in chat_history:
+        match_keys: list[str] = []
+        for idx, msg in enumerate(chat_history):
             role = msg.get("role")
             parts = msg.get("parts", [])
             saved_ts = msg.get("timestamp", "")
@@ -1864,9 +2038,10 @@ def main(page: ft.Page):
                     text = repair_mojibake(p["text"])
                     break
             if text:
-                if search_q and search_q not in text.lower():
-                    continue
-                match_count += 1
+                is_match = bool(search_q) and (search_q in text.lower())
+                row_key = f"search_match_{idx}" if is_match else None
+                if row_key:
+                    match_keys.append(row_key)
                 is_err = (role != "user") and text.startswith("Arey yaar, network hang ho gaya")
                 is_cid = (not is_err) and ("Pehli Nazar:" in text and "Final Verdict:" in text)
                 add_bubble(
@@ -1876,29 +2051,29 @@ def main(page: ft.Page):
                     date_iso=saved_date,
                     is_cid_case=is_cid,
                     is_error_reply=is_err,
+                    is_search_match=is_match,
+                    row_key=row_key,
                 )
 
+        chat_search_state["match_keys"] = match_keys
         if search_q:
-            chat_search_count_text.value = f"{match_count} match{'es' if match_count != 1 else ''}"
-            if match_count == 0:
-                chat_list.controls.append(
-                    ft.Container(
-                        padding=16,
-                        alignment=ft.Alignment(0, 0),
-                        content=ft.Text(
-                            f"No messages matching '{search_q}'",
-                            size=13,
-                            color=ft.Colors.ON_SURFACE_VARIANT,
-                        ),
-                    )
-                )
+            chat_search_count_text.value = (
+                f"0/{len(match_keys)}" if match_keys else "0 matches"
+            )
+            prev_match_btn.disabled = len(match_keys) == 0
+            next_match_btn.disabled = len(match_keys) == 0
+        else:
+            chat_search_count_text.value = ""
+            prev_match_btn.disabled = True
+            next_match_btn.disabled = True
+
         assign_last_item_key()
         sync_composer_controls()
         if not search_q:
             page.run_task(force_scroll_bottom, True)
 
     def clear_chat(e):
-        pause_any_active_audio()
+        stop_any_active_audio(reset_position=True)
         chat_history.clear()
         save_history(chat_history)
         cleanup_voice_recordings()
@@ -1911,11 +2086,15 @@ def main(page: ft.Page):
     def toggle_cid_mode(e):
         cid_mode_state["active"] = not cid_mode_state["active"]
         if cid_mode_state["active"]:
+            active_lens_state["key"] = "CID Dossier"
             cid_drawer_btn.icon_color = ft.Colors.AMBER
             user_input.hint_text = "CID Mode ON: case, photo, ya doc bhej..."
         else:
+            if active_lens_state["key"] == "CID Dossier":
+                active_lens_state["key"] = "Normal"
             cid_drawer_btn.icon_color = ft.Colors.ON_SURFACE_VARIANT
             user_input.hint_text = "Message Dikshu..."
+        refresh_lens_row()
         sync_header_state()
         page.update()
 
@@ -2018,7 +2197,7 @@ def main(page: ft.Page):
             ),
             ft.IconButton(
                 icon=ft.Icons.DOWNLOAD_ROUNDED,
-                tooltip="Export Chat Transcript",
+                tooltip="Session Snapshot & Export",
                 on_click=open_transcript_dialog,
             ),
             ft.IconButton(
@@ -2041,7 +2220,11 @@ def main(page: ft.Page):
         plus_btn.disabled = not enabled
         cid_drawer_btn.disabled = not enabled
 
-    def _prepare_user_parts(user_text: str, batch_attachments: list[dict]) -> tuple[list[dict] | None, str | None]:
+    def _prepare_user_parts(
+        user_text: str,
+        batch_attachments: list[dict],
+        lens_key: str = "Normal",
+    ) -> tuple[list[dict] | None, str | None]:
         user_parts: list[dict] = []
         img_items = [a for a in batch_attachments if a["kind"] == "image" and a.get("path")]
         doc_items = [a for a in batch_attachments if a["kind"] == "doc" and a.get("path")]
@@ -2079,7 +2262,7 @@ def main(page: ft.Page):
                     }
                 )
             except Exception as ex:
-                return None, f"`{aud.get('name', 'Voice Note')}` read nahi ho payi bhai! (Error: {ex})"
+                return None, f"`{aud.get('name', 'Voice Note')}` read nahi ho paya bhai! (Error: {ex})"
 
         if img_items and doc_items:
             default_prompt = (
@@ -2104,7 +2287,8 @@ def main(page: ft.Page):
         else:
             default_prompt = ""
 
-        prompt_text = user_text or default_prompt
+        raw_prompt = user_text or default_prompt
+        prompt_text = apply_reply_lens(lens_key, raw_prompt) if raw_prompt else ""
         if prompt_text:
             user_parts.append({"text": prompt_text})
 
@@ -2204,6 +2388,7 @@ def main(page: ft.Page):
             last_request_cache["user_ts"],
             last_request_cache["user_date"],
             last_request_cache["use_cid"],
+            last_request_cache.get("lens_key", "Normal"),
             stop_event,
             update_streaming_text,
             finish_with_text,
@@ -2217,6 +2402,7 @@ def main(page: ft.Page):
         user_ts: str,
         user_date: str,
         use_cid: bool,
+        lens_key: str,
         stop_event: threading.Event,
         update_streaming_text,
         finish_with_text,
@@ -2229,7 +2415,7 @@ def main(page: ft.Page):
 
         if not is_retry:
             user_parts, prep_err = await asyncio.to_thread(
-                _prepare_user_parts, user_text, batch_attachments
+                _prepare_user_parts, user_text, batch_attachments, lens_key
             )
             if prep_err or not user_parts:
                 finish_with_text(
@@ -2242,10 +2428,14 @@ def main(page: ft.Page):
                 page.update()
                 return
 
+            saved_display_parts = [
+                {"text": user_text} if ("text" in p and user_text) else p
+                for p in user_parts
+            ]
             chat_history.append(
                 {
                     "role": "user",
-                    "parts": user_parts,
+                    "parts": saved_display_parts,
                     "timestamp": user_ts,
                     "date": user_date,
                 }
@@ -2270,13 +2460,31 @@ def main(page: ft.Page):
             "X-goog-api-key": active_key,
         }
 
+        budgeted_contents = build_smart_context(chat_history, current_query=user_text)
+        if budgeted_contents and user_text and lens_key != "Normal":
+            last_msg = dict(budgeted_contents[-1])
+            lensed_prompt = apply_reply_lens(lens_key, user_text)
+            last_msg["parts"] = [
+                {"text": lensed_prompt} if "text" in p else p
+                for p in last_msg.get("parts", [])
+            ]
+            budgeted_contents[-1] = last_msg
+
         payload = {
             "system_instruction": {
-                "parts": [{"text": get_dynamic_system_prompt(memories, cid_mode=use_cid)}]
+                "parts": [
+                    {
+                        "text": get_dynamic_system_prompt(
+                            memories,
+                            cid_mode=use_cid,
+                            query_hint=user_text,
+                        )
+                    }
+                ]
             },
-            "contents": build_api_contents(chat_history),
+            "contents": budgeted_contents,
             "generationConfig": {
-                "maxOutputTokens": 200 if use_cid else 180,
+                "maxOutputTokens": 240 if use_cid else 200,
                 "temperature": 0.85,
             },
         }
@@ -2300,6 +2508,12 @@ def main(page: ft.Page):
         for model in MODELS:
             if cancel_ev.is_set():
                 break
+            telemetry_hud.start(model)
+            try:
+                page.update()
+            except Exception:
+                pass
+
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
             api_start = time.perf_counter()
             try:
@@ -2314,7 +2528,7 @@ def main(page: ft.Page):
                 )
                 api_elapsed = time.perf_counter() - api_start
                 print(
-                    f"[Dixit] stream model={model} cid={use_cid} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s ok={ok}"
+                    f"[Dixit] stream model={model} lens={lens_key} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s ok={ok}"
                 )
                 if not ok:
                     if cancel_ev.is_set():
@@ -2341,7 +2555,7 @@ def main(page: ft.Page):
             except Exception as ex:
                 api_elapsed = time.perf_counter() - api_start
                 print(
-                    f"[Dixit] stream model={model} cid={use_cid} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s err={ex}"
+                    f"[Dixit] stream model={model} lens={lens_key} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s err={ex}"
                 )
                 last_err = ex
 
@@ -2371,6 +2585,7 @@ def main(page: ft.Page):
             )
 
         stop_event.set()
+        telemetry_hud.finish()
         stream_control["active"] = False
         stream_control["cancel_event"] = None
         set_inputs_enabled(True)
@@ -2379,19 +2594,23 @@ def main(page: ft.Page):
 
     def dispatch_send(override_text: str | None = None):
         close_drawer_if_open()
-        pause_any_active_audio()
+        stop_any_active_audio(reset_position=True)
         text = (override_text if override_text is not None else (user_input.value or "")).strip()
         batch_attachments = list(attachments)
-        use_cid = cid_mode_state["active"]
+        lens_key = active_lens_state["key"]
+        use_cid = cid_mode_state["active"] or lens_key == "CID Dossier"
 
         if not text and not batch_attachments:
             return
 
-        if chat_search_state["query"]:
+        if chat_search_state["open"] or chat_search_state["query"]:
             chat_search_state["query"] = ""
+            chat_search_state["match_keys"] = []
+            chat_search_state["current_idx"] = -1
             chat_search_field.value = ""
             chat_search_bar.visible = False
             chat_search_state["open"] = False
+            render_saved_chat()
 
         user_is_scrolled_up["flag"] = False
         scroll_down_btn.visible = False
@@ -2422,6 +2641,7 @@ def main(page: ft.Page):
                 "user_ts": user_ts,
                 "user_date": user_date,
                 "use_cid": use_cid,
+                "lens_key": lens_key,
             }
         )
 
@@ -2454,6 +2674,7 @@ def main(page: ft.Page):
             user_ts,
             user_date,
             use_cid,
+            lens_key,
             stop_event,
             update_streaming_text,
             finish_with_text,
@@ -2468,6 +2689,7 @@ def main(page: ft.Page):
         sync_composer_controls()
         page.update()
 
+    refresh_lens_row()
     vibe_row.controls = [
         ft.Container(
             padding=ft.Padding(left=11, right=11, top=6, bottom=6),
@@ -2481,7 +2703,7 @@ def main(page: ft.Page):
                 color=ft.Colors.ON_SURFACE,
             ),
         )
-        for v_label, v_prompt in VIBE_CHIPS
+        for v_label, v_prompt in get_contextual_starters()
     ]
     cid_drawer_btn.on_click = toggle_cid_mode
 
@@ -2544,7 +2766,9 @@ def main(page: ft.Page):
             spacing=6,
             tight=True,
             controls=[
+                telemetry_hud.container,
                 suggest_memory_bar,
+                lens_row,
                 vibe_row,
                 attach_drawer,
                 preview_bar,
@@ -2572,4 +2796,5 @@ def main(page: ft.Page):
     page.run_task(force_scroll_bottom, True)
 
 
-ft.run(main)
+if __name__ == "__main__":
+    ft.run(main)
