@@ -23,6 +23,7 @@ from persona import (
     REPLY_LENSES,
     STARTER_GREETING,
     apply_reply_lens,
+    build_followup_suggestions,
     current_date_iso,
     current_timestamp,
     format_chat_day_label,
@@ -1834,6 +1835,8 @@ def main(page: ft.Page):
                     width=MAX_BUBBLE_WIDTH,
                 )
             ]
+            if not is_error:
+                refresh_followup_row(clean_final, active_lens_state["key"])
             page.run_task(force_scroll_bottom, True)
 
         page.run_task(animate_wave)
@@ -1856,6 +1859,7 @@ def main(page: ft.Page):
         add_bubble(STARTER_GREETING, is_user=False, date_iso=first_saved_date)
 
         match_keys: list[str] = []
+        last_bot_text = ""
         for idx, msg in enumerate(chat_history):
             role = msg.get("role")
             parts = msg.get("parts", [])
@@ -1867,6 +1871,8 @@ def main(page: ft.Page):
                     text = repair_mojibake(p["text"])
                     break
             if text:
+                if role != "user":
+                    last_bot_text = text
                 is_starred = idx in starred_indices
                 text_matches = (not search_q) or (search_q in text.lower())
                 star_matches = (not starred_only) or is_starred
@@ -1888,6 +1894,11 @@ def main(page: ft.Page):
                     is_search_match=is_highlighted,
                     row_key=row_key,
                 )
+
+        if last_bot_text and not last_bot_text.startswith("GEMINI_API_KEY set nahi hai"):
+            refresh_followup_row(last_bot_text, active_lens_state["key"])
+        else:
+            followup_row.visible = False
 
         chat_search_state["match_keys"] = match_keys
         if search_q or starred_only:
@@ -1915,6 +1926,7 @@ def main(page: ft.Page):
         clear_attachment()
         suggested_memory_state["note"] = None
         suggest_memory_bar.visible = False
+        followup_row.visible = False
         render_saved_chat()
         page.update()
 
@@ -2048,8 +2060,32 @@ def main(page: ft.Page):
         ],
     )
 
-    # === MAIN SECTION 4: COMPOSER, GUARDRAILS & SSE STREAM PIPELINE ===
+    # === MAIN SECTION 4: COMPOSER, FOLLOW-UP CHIPS & SSE STREAM PIPELINE ===
     lens_row = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO, controls=[])
+    followup_row = ft.Row(visible=False, spacing=6, scroll=ft.ScrollMode.AUTO, controls=[])
+
+    def refresh_followup_row(reply_text: str, lens_key: str):
+        chips = build_followup_suggestions(reply_text, lens_key=lens_key)
+        if not chips or stream_control["active"]:
+            followup_row.visible = False
+            return
+        followup_row.controls = [
+            ft.Container(
+                padding=ft.Padding(left=10, right=10, top=5, bottom=5),
+                border_radius=14,
+                bgcolor=ft.Colors.SURFACE_CONTAINER,
+                border=ft.Border.all(1, ft.Colors.with_opacity(0.14, ft.Colors.PRIMARY)),
+                on_click=lambda e, prompt=f_prompt: dispatch_send(prompt),
+                content=ft.Text(
+                    f"↳ {f_label}",
+                    size=11,
+                    color=ft.Colors.PRIMARY,
+                    weight=ft.FontWeight.W_500,
+                ),
+            )
+            for f_label, f_prompt in chips
+        ]
+        followup_row.visible = True
 
     def select_reply_lens(lens_key: str):
         active_lens_state["key"] = lens_key
@@ -2584,6 +2620,7 @@ def main(page: ft.Page):
 
         user_is_scrolled_up["flag"] = False
         scroll_down_btn.visible = False
+        followup_row.visible = False
         cancel_ev = threading.Event()
         stream_control["cancel_event"] = cancel_ev
         stream_control["active"] = True
@@ -2843,6 +2880,7 @@ def main(page: ft.Page):
 
         user_is_scrolled_up["flag"] = False
         scroll_down_btn.visible = False
+        followup_row.visible = False
 
         if hero_intro_card in chat_list.controls:
             chat_list.controls.remove(hero_intro_card)
@@ -3003,6 +3041,7 @@ def main(page: ft.Page):
                 telemetry_hud.container,
                 draft_queue_bar,
                 suggest_memory_bar,
+                followup_row,
                 lens_row,
                 vibe_row,
                 attach_drawer,

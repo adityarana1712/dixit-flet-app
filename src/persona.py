@@ -133,6 +133,50 @@ def get_contextual_starters(now: datetime | None = None) -> list[tuple[str, str]
     ]
 
 
+def build_followup_suggestions(last_reply: str, lens_key: str = "Normal") -> list[tuple[str, str]]:
+    """Generates up to 3 quick follow-up chips tailored to Dixit's latest reply and active lens."""
+    clean = " ".join((last_reply or "").split()).strip()
+    if not clean:
+        return []
+
+    lowered = clean.lower()
+    suggestions: list[tuple[str, str]] = []
+
+    if any(k in lowered for k in ("plan", "step", "checklist", "schedule", "routine", "exam", "prep")):
+        suggestions.append((
+            "Step-by-step checklist",
+            "Is plan ko ek crisp, actionable step-by-step checklist mein tod de bhai.",
+        ))
+    elif any(k in lowered for k in ("error", "bug", "issue", "fix", "code", "crash")):
+        suggestions.append((
+            "Root cause & fix",
+            "Iska exact root cause aur sabse clean fix kya hoga Hinglish mein samjha de.",
+        ))
+    else:
+        suggestions.append((
+            "Aur detail mein bata",
+            "Is baat ko thoda aur practical example ke saath detail mein samjha de bhai.",
+        ))
+
+    if lens_key != "CID Dossier":
+        suggestions.append((
+            "CID Dossier check",
+            "Ab is poori baat ka CID mode mein Pehli Nazar, Barikiyaan aur Final Verdict de!",
+        ))
+    else:
+        suggestions.append((
+            "Short TL;DR",
+            "Iska 3 bullet point mein crisp TL;DR nikaal de bhai.",
+        ))
+
+    suggestions.append((
+        "Friendly roast",
+        "Is pe ek halka-phulka dostana roast maar de bhai 😄",
+    ))
+
+    return suggestions[:3]
+
+
 # === PERSONA SECTION 3: LENS APPLICATION & RELEVANCE-RANKED MEMORY ===
 def apply_reply_lens(lens_key: str, text: str) -> str:
     clean = (text or "").strip()
