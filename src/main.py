@@ -1,3 +1,4 @@
+# === MAIN SECTION 1: IMPORTS, TELEMETRY HUD & UI HELPERS ===
 import asyncio
 import json
 import math
@@ -15,6 +16,7 @@ from media import (
     encode_audio_file,
     encode_image_file,
     format_file_size,
+    validate_attachment_guardrails,
 )
 from persona import (
     MAX_MEMORIES,
@@ -27,33 +29,38 @@ from persona import (
     get_ambient_status,
     get_contextual_starters,
     get_dynamic_system_prompt,
+    get_lens_generation_config,
 )
 from storage import (
     cleanup_voice_recordings,
     compute_session_stats,
     detect_memory_suggestion,
     export_backup_json,
+    find_conflicting_memory,
     format_memory_snippet,
     format_transcript_markdown,
     get_session,
     import_backup_json,
     load_api_key,
+    load_draft_queue,
     load_history,
     load_memories,
     load_saved_device_key,
+    load_starred_indices,
     new_voice_note_path,
     repair_mojibake,
     reset_session,
     sanitize_history_entries,
     save_device_key,
+    save_draft_queue,
     save_history,
     save_memories,
+    save_starred_indices,
     save_transcript_markdown_file,
 )
 
 MAX_ATTACHMENTS = 15
 MAX_BUBBLE_WIDTH = 310
-LAST_ITEM_KEY = "last_chat_item"
 
 MODELS = [
     "gemini-3.5-flash-lite",
@@ -180,6 +187,7 @@ def speak_text_async(text: str):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+# === MAIN SECTION 2: APP STATE, DIALOGS, MEMORY CONFLICT & DRAFT QUEUE ===
 def main(page: ft.Page):
     page.title = "Dixit"
     page.theme_mode = ft.ThemeMode.SYSTEM
@@ -187,6 +195,9 @@ def main(page: ft.Page):
 
     chat_history = sanitize_history_entries(load_history())
     memories = [repair_mojibake(m) for m in load_memories()]
+    starred_indices = set(load_starred_indices())
+    draft_queue = load_draft_queue()
+
     cid_mode_state = {"active": False}
     active_lens_state = {"key": "Normal"}
     recording_state = {"active": False, "path": None, "seconds": 0, "stop_event": None}
@@ -195,6 +206,7 @@ def main(page: ft.Page):
     chat_search_state = {
         "open": False,
         "query": "",
+        "starred_only": False,
         "match_keys": [],
         "current_idx": -1,
     }
@@ -361,7 +373,7 @@ def main(page: ft.Page):
         lightbox_dialog.open = True
         page.update()
 
-    # --- Memory Vault + Search + Edit + Backup/Restore ---
+    # --- Memory Vault + Conflict/Dedup + Search + Edit + Backup/Restore ---
     memory_search_input = ft.TextField(
         hint_text="Search memories...",
         prefix_icon=ft.Icons.SEARCH_ROUNDED,
@@ -386,6 +398,70 @@ def main(page: ft.Page):
         min_lines=2,
         max_lines=4,
     )
+
+    conflict_state = {"idx": -1, "new_note": ""}
+    conflict_existing_text = ft.Text("", size=12.5, color=ft.Colors.ON_SURFACE_VARIANT)
+    conflict_incoming_text = ft.Text("", size=12.5, weight=ft.FontWeight.W_600)
+
+    def close_conflict_dialog(e=None):
+        conflict_dialog.open = False
+        conflict_state["idx"] = -1
+        conflict_state["new_note"] = ""
+        page.update()
+
+    def replace_conflicting_memory(e=None):
+        idx = conflict_state["idx"]
+        new_note = conflict_state["new_note"]
+        if 0 <= idx < len(memories) and new_note:
+            memories[idx] = new_note
+            save_memories(memories)
+            suggested_memory_state["note"] = None
+            suggest_memory_bar.visible = False
+            refresh_memory_list()
+            show_snack("Purani memory replace kar di ✅", duration=1600)
+        conflict_dialog.open = False
+        conflict_state["idx"] = -1
+        conflict_state["new_note"] = ""
+        page.update()
+
+    def keep_both_memories(e=None):
+        new_note = conflict_state["new_note"]
+        if new_note and new_note not in memories:
+            memories.insert(0, new_note)
+            del memories[MAX_MEMORIES:]
+            save_memories(memories)
+            suggested_memory_state["note"] = None
+            suggest_memory_bar.visible = False
+            refresh_memory_list()
+            show_snack("Nayi memory bhi save kar li 📌", duration=1600)
+        conflict_dialog.open = False
+        conflict_state["idx"] = -1
+        conflict_state["new_note"] = ""
+        page.update()
+
+    conflict_dialog = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Similar Memory Found"),
+        content=ft.Container(
+            width=330,
+            content=ft.Column(
+                tight=True,
+                spacing=8,
+                controls=[
+                    ft.Text("Existing:", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                    conflict_existing_text,
+                    ft.Text("New:", size=11, color=ft.Colors.PRIMARY),
+                    conflict_incoming_text,
+                ],
+            ),
+        ),
+        actions=[
+            ft.TextButton("Cancel", on_click=close_conflict_dialog),
+            ft.TextButton("Keep Both", on_click=keep_both_memories),
+            ft.Button("Replace Old", on_click=replace_conflicting_memory),
+        ],
+    )
+    page.overlay.append(conflict_dialog)
 
     def close_edit_memory_dialog(e=None):
         edit_memory_dialog.open = False
@@ -488,14 +564,31 @@ def main(page: ft.Page):
                 )
             )
 
-    def add_memory_note(note: str):
+    def add_memory_note(note: str, check_conflict: bool = True):
         clean = format_memory_snippet(repair_mojibake(note), limit=140)
         if not clean:
             return
-        if clean not in memories:
-            memories.insert(0, clean)
-            del memories[MAX_MEMORIES:]
-            save_memories(memories)
+        if clean in memories:
+            suggested_memory_state["note"] = None
+            suggest_memory_bar.visible = False
+            show_snack("Ye memory pehle se saved hai bhai.", duration=1400)
+            return
+
+        if check_conflict:
+            conflict = find_conflicting_memory(clean, memories)
+            if conflict is not None:
+                c_idx, existing_txt = conflict
+                conflict_state["idx"] = c_idx
+                conflict_state["new_note"] = clean
+                conflict_existing_text.value = existing_txt
+                conflict_incoming_text.value = clean
+                conflict_dialog.open = True
+                page.update()
+                return
+
+        memories.insert(0, clean)
+        del memories[MAX_MEMORIES:]
+        save_memories(memories)
         suggested_memory_state["note"] = None
         suggest_memory_bar.visible = False
         refresh_memory_list()
@@ -505,7 +598,7 @@ def main(page: ft.Page):
         val = (new_memory_input.value or "").strip()
         if val:
             new_memory_input.value = ""
-            add_memory_note(val)
+            add_memory_note(val, check_conflict=True)
 
     backup_json_field = ft.TextField(
         label="Backup JSON (Copy or Paste to Restore)",
@@ -530,6 +623,8 @@ def main(page: ft.Page):
             memories.extend([repair_mojibake(m) for m in restored_mems])
             chat_history.clear()
             chat_history.extend(sanitize_history_entries(restored_hist))
+            starred_indices.clear()
+            save_starred_indices([])
             refresh_memory_list()
             render_saved_chat()
             backup_dialog.open = False
@@ -669,25 +764,89 @@ def main(page: ft.Page):
     page.overlay.append(transcript_dialog)
 
     def open_transcript_dialog(e=None):
-        stats = compute_session_stats(chat_history, memories)
+        stats = compute_session_stats(chat_history, memories, starred_count=len(starred_indices))
         snapshot_row.controls = [
-            ft.Text(f"You: {stats['user_messages']}", size=11.5, weight=ft.FontWeight.W_600),
-            ft.Text(f"Dikshu: {stats['bot_messages']}", size=11.5, weight=ft.FontWeight.W_600),
-            ft.Text(f"Mem: {stats['memory_count']}", size=11.5, weight=ft.FontWeight.W_600),
-            ft.Text(f"Lens: {active_lens_state['key']}", size=11.5, weight=ft.FontWeight.W_600),
+            ft.Text(f"You: {stats['user_messages']}", size=11, weight=ft.FontWeight.W_600),
+            ft.Text(f"Bot: {stats['bot_messages']}", size=11, weight=ft.FontWeight.W_600),
+            ft.Text(f"Mem: {stats['memory_count']}", size=11, weight=ft.FontWeight.W_600),
+            ft.Text(f"⭐ {stats['starred_count']}", size=11, weight=ft.FontWeight.W_600),
         ]
         transcript_field.value = format_transcript_markdown(chat_history)
         transcript_dialog.open = True
         page.update()
 
-    # --- Chat List, Hero Intro Card & Scroll-to-Bottom Pill ---
-    def assign_last_item_key():
-        for ctrl in chat_list.controls:
-            if getattr(ctrl, "key", None) == LAST_ITEM_KEY:
-                ctrl.key = None
-        if chat_list.controls:
-            chat_list.controls[-1].key = LAST_ITEM_KEY
+    # --- Draft Queue Bar (Offline / Failed Turn Queue) ---
+    draft_queue_label = ft.Text("", size=11.5, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
 
+    def sync_draft_queue_bar():
+        if not draft_queue:
+            draft_queue_bar.visible = False
+            return
+        top_draft = draft_queue[0]
+        draft_queue_label.value = (
+            f"Queued ({len(draft_queue)}): \"{top_draft.get('text', '')}\" [{top_draft.get('lens_key', 'Normal')}]"
+        )
+        draft_queue_bar.visible = True
+
+    def flush_next_draft(e=None):
+        if not draft_queue or stream_control["active"]:
+            return
+        item = draft_queue.pop(0)
+        save_draft_queue(draft_queue)
+        sync_draft_queue_bar()
+        lens_key = item.get("lens_key", "Normal")
+        active_lens_state["key"] = lens_key
+        cid_mode_state["active"] = lens_key == "CID Dossier"
+        refresh_lens_row()
+        sync_header_state()
+        dispatch_send(override_text=item.get("text", ""))
+
+    def discard_queued_drafts(e=None):
+        draft_queue.clear()
+        save_draft_queue(draft_queue)
+        sync_draft_queue_bar()
+        show_snack("Queued drafts cleared.", duration=1300)
+        page.update()
+
+    draft_queue_bar = ft.Container(
+        visible=False,
+        padding=ft.Padding(left=12, right=6, top=5, bottom=5),
+        border_radius=12,
+        bgcolor=ft.Colors.SURFACE_CONTAINER,
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.2, ft.Colors.AMBER)),
+        content=ft.Row(
+            spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Icon(ft.Icons.SCHEDULE_SEND_ROUNDED, size=16, color=ft.Colors.AMBER),
+                draft_queue_label,
+                ft.TextButton("Send Next", on_click=flush_next_draft),
+                ft.IconButton(
+                    icon=ft.Icons.DELETE_SWEEP_ROUNDED,
+                    icon_size=16,
+                    tooltip="Clear queued drafts",
+                    style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+                    on_click=discard_queued_drafts,
+                ),
+            ],
+        ),
+    )
+
+    def queue_message_draft(raw_text: str, lens_key: str):
+        clean = repair_mojibake(raw_text).strip()
+        if not clean:
+            return
+        draft_queue.append(
+            {
+                "text": clean,
+                "lens_key": lens_key,
+                "queued_at": current_timestamp(),
+            }
+        )
+        save_draft_queue(draft_queue)
+        sync_draft_queue_bar()
+
+    # === MAIN SECTION 3: CHAT VIEWPORT, STARS, SEARCH JUMP & AUDIO ===
     async def scroll_to_bottom(e=None):
         user_is_scrolled_up["flag"] = False
         scroll_down_btn.visible = False
@@ -696,11 +855,7 @@ def main(page: ft.Page):
         except Exception:
             pass
         try:
-            if chat_list.controls:
-                assign_last_item_key()
-                await chat_list.scroll_to(key=LAST_ITEM_KEY, duration=150)
-            else:
-                await chat_list.scroll_to(offset=-1, duration=150)
+            await chat_list.scroll_to(offset=-1, duration=140)
         except Exception:
             try:
                 await chat_list.scroll_to(offset=-1, duration=0)
@@ -708,26 +863,19 @@ def main(page: ft.Page):
                 pass
 
     async def force_scroll_bottom(force: bool = True):
-        if chat_search_state["query"]:
+        if chat_search_state["query"] or chat_search_state["starred_only"]:
             return
         if not force and user_is_scrolled_up["flag"]:
             return
         user_is_scrolled_up["flag"] = False
         scroll_down_btn.visible = False
         try:
-            if chat_list.controls:
-                assign_last_item_key()
-                await chat_list.scroll_to(key=LAST_ITEM_KEY, duration=0)
-            else:
-                await chat_list.scroll_to(offset=-1, duration=0)
+            await chat_list.scroll_to(offset=-1, duration=0)
         except Exception:
-            try:
-                await chat_list.scroll_to(offset=-1, duration=0)
-            except Exception:
-                pass
+            pass
 
     def on_chat_scroll(e):
-        if chat_search_state["query"]:
+        if chat_search_state["query"] or chat_search_state["starred_only"]:
             return
         try:
             pixels = getattr(e, "pixels", None)
@@ -815,7 +963,20 @@ def main(page: ft.Page):
         ),
     )
 
-    # --- In-Chat Search Bar + Match Highlight & Jump-to-Match (▲ / ▼) ---
+    def toggle_star_index(msg_idx: int | None):
+        if msg_idx is None or msg_idx < 0:
+            return
+        if msg_idx in starred_indices:
+            starred_indices.remove(msg_idx)
+            show_snack("Star hata diya.", duration=1200)
+        else:
+            starred_indices.add(msg_idx)
+            show_snack("Message starred ⭐", duration=1200)
+        save_starred_indices(sorted(starred_indices))
+        render_saved_chat()
+        page.update()
+
+    # --- In-Chat Search + Starred Filter + Match Jump (▲ / ▼) ---
     chat_search_count_text = ft.Text(
         "",
         size=11,
@@ -863,6 +1024,28 @@ def main(page: ft.Page):
         on_click=lambda e: page.run_task(jump_to_search_match, 1),
     )
 
+    def toggle_starred_filter(e=None):
+        chat_search_state["starred_only"] = not chat_search_state["starred_only"]
+        starred_filter_btn.icon_color = (
+            ft.Colors.AMBER if chat_search_state["starred_only"] else ft.Colors.ON_SURFACE_VARIANT
+        )
+        if not chat_search_state["open"]:
+            chat_search_state["open"] = True
+            chat_search_bar.visible = True
+        render_saved_chat()
+        page.update()
+        if chat_search_state["match_keys"]:
+            page.run_task(jump_to_search_match, 0)
+
+    starred_filter_btn = ft.IconButton(
+        icon=ft.Icons.STAR_ROUNDED,
+        icon_size=18,
+        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        tooltip="Filter starred messages",
+        style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+        on_click=toggle_starred_filter,
+    )
+
     def on_search_query_changed(e):
         chat_search_state["query"] = (e.control.value or "").strip().lower()
         render_saved_chat()
@@ -882,6 +1065,8 @@ def main(page: ft.Page):
         chat_search_bar.visible = chat_search_state["open"]
         if not chat_search_state["open"]:
             chat_search_state["query"] = ""
+            chat_search_state["starred_only"] = False
+            starred_filter_btn.icon_color = ft.Colors.ON_SURFACE_VARIANT
             chat_search_state["match_keys"] = []
             chat_search_state["current_idx"] = -1
             chat_search_field.value = ""
@@ -904,6 +1089,7 @@ def main(page: ft.Page):
             controls=[
                 ft.Icon(ft.Icons.SEARCH_ROUNDED, size=18, color=ft.Colors.ON_SURFACE_VARIANT),
                 chat_search_field,
+                starred_filter_btn,
                 chat_search_count_text,
                 prev_match_btn,
                 next_match_btn,
@@ -929,7 +1115,7 @@ def main(page: ft.Page):
     def accept_suggested_memory(e=None):
         note = suggested_memory_state.get("note")
         if note:
-            add_memory_note(note)
+            add_memory_note(note, check_conflict=True)
             page.update()
 
     def dismiss_suggested_memory(e=None):
@@ -978,380 +1164,6 @@ def main(page: ft.Page):
         ),
     )
 
-    # --- Multi-Lens Selector Row, Vibe Row, Attachments & Composer Controls ---
-    lens_row = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO, controls=[])
-
-    def select_reply_lens(lens_key: str):
-        active_lens_state["key"] = lens_key
-        cid_mode_state["active"] = lens_key == "CID Dossier"
-        refresh_lens_row()
-        sync_header_state()
-        page.update()
-
-    def refresh_lens_row():
-        lens_row.controls.clear()
-        for key, short_label, _ in REPLY_LENSES:
-            is_selected = active_lens_state["key"] == key
-            lens_row.controls.append(
-                ft.Container(
-                    padding=ft.Padding(left=10, right=10, top=5, bottom=5),
-                    border_radius=14,
-                    bgcolor=ft.Colors.PRIMARY_CONTAINER if is_selected else ft.Colors.SURFACE_CONTAINER,
-                    border=ft.Border.all(
-                        1,
-                        ft.Colors.PRIMARY if is_selected else ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE),
-                    ),
-                    on_click=lambda e, k=key: select_reply_lens(k),
-                    content=ft.Text(
-                        short_label,
-                        size=11,
-                        weight=ft.FontWeight.W_600 if is_selected else ft.FontWeight.NORMAL,
-                        color=ft.Colors.ON_PRIMARY_CONTAINER if is_selected else ft.Colors.ON_SURFACE,
-                    ),
-                )
-            )
-
-    preview_items_row = ft.Row(
-        spacing=8,
-        scroll=ft.ScrollMode.AUTO,
-        expand=True,
-    )
-    preview_summary_text = ft.Text(
-        "",
-        size=12,
-        weight=ft.FontWeight.W_500,
-    )
-
-    vibe_row = ft.Row(
-        spacing=6,
-        scroll=ft.ScrollMode.AUTO,
-        controls=[],
-    )
-    plus_btn = ft.IconButton(
-        icon=ft.Icons.ADD_ROUNDED,
-        icon_color=ft.Colors.ON_SURFACE_VARIANT,
-        tooltip="More options & attachments",
-    )
-    user_input = ft.TextField(
-        hint_text="Message Dikshu...",
-        expand=True,
-        border=ft.OutlineInputBorder(border_radius=24),
-        content_padding=ft.Padding(left=14, right=14, top=10, bottom=10),
-    )
-    mic_inline_btn = ft.IconButton(
-        icon=ft.Icons.MIC_ROUNDED,
-        icon_color=ft.Colors.PRIMARY,
-        tooltip="Record or Attach Voice Note",
-    )
-    send_btn = ft.IconButton(
-        visible=False,
-        icon=ft.Icons.SEND_ROUNDED,
-        icon_color=ft.Colors.PRIMARY,
-        tooltip="Send message",
-    )
-    cid_drawer_btn = ft.IconButton(
-        icon=ft.Icons.SEARCH_ROUNDED,
-        icon_color=ft.Colors.ON_SURFACE_VARIANT,
-        tooltip="Toggle CID Case Mode",
-    )
-
-    def sync_composer_controls():
-        has_text = bool((user_input.value or "").strip())
-        has_att = bool(attachments)
-        show_send = has_text or has_att
-        send_btn.visible = show_send
-        mic_inline_btn.visible = not show_send
-        vibe_row.visible = (not has_text) and (len(chat_history) <= 2)
-
-    def refresh_preview_bar():
-        preview_items_row.controls.clear()
-        if not attachments:
-            preview_bar.visible = False
-            sync_composer_controls()
-            return
-
-        img_count = sum(1 for a in attachments if a["kind"] == "image")
-        doc_count = sum(1 for a in attachments if a["kind"] == "doc")
-        aud_count = sum(1 for a in attachments if a["kind"] == "audio")
-        parts_label = []
-        if img_count:
-            parts_label.append(f"{img_count} photo{'s' if img_count > 1 else ''}")
-        if doc_count:
-            parts_label.append(f"{doc_count} doc{'s' if doc_count > 1 else ''}")
-        if aud_count:
-            parts_label.append(f"{aud_count} voice note{'s' if aud_count > 1 else ''}")
-        preview_summary_text.value = (
-            f"Selected ({len(attachments)}/{MAX_ATTACHMENTS}): " + ", ".join(parts_label)
-        )
-
-        for idx, item in enumerate(attachments):
-            def make_remove_handler(i: int):
-                def _remove(e):
-                    if 0 <= i < len(attachments):
-                        attachments.pop(i)
-                        refresh_preview_bar()
-                        page.update()
-                return _remove
-
-            if item["kind"] == "image":
-                chip = ft.Container(
-                    width=62,
-                    height=62,
-                    border_radius=12,
-                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                    content=ft.Stack(
-                        expand=True,
-                        controls=[
-                            ft.Image(
-                                src=item["path"],
-                                width=62,
-                                height=62,
-                                fit=ft.BoxFit.COVER,
-                            ),
-                            ft.Container(
-                                right=2,
-                                top=2,
-                                bgcolor=ft.Colors.with_opacity(0.68, ft.Colors.BLACK),
-                                border_radius=10,
-                                padding=2,
-                                content=ft.Icon(
-                                    icon=ft.Icons.CLOSE_ROUNDED,
-                                    size=14,
-                                    color=ft.Colors.WHITE,
-                                ),
-                                on_click=make_remove_handler(idx),
-                            ),
-                        ],
-                    ),
-                )
-            else:
-                icon_name = (
-                    ft.Icons.MIC_ROUNDED if item["kind"] == "audio" else ft.Icons.DESCRIPTION_ROUNDED
-                )
-                chip = ft.Container(
-                    padding=ft.Padding(left=8, right=6, top=6, bottom=6),
-                    border_radius=12,
-                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
-                    border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
-                    content=ft.Row(
-                        spacing=6,
-                        tight=True,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        controls=[
-                            ft.Icon(
-                                icon=icon_name,
-                                size=20,
-                                color=ft.Colors.PRIMARY,
-                            ),
-                            ft.Text(
-                                item["name"],
-                                size=12,
-                                max_lines=1,
-                                overflow=ft.TextOverflow.ELLIPSIS,
-                                width=95,
-                            ),
-                            ft.Icon(
-                                icon=ft.Icons.CLOSE_ROUNDED,
-                                size=15,
-                                on_click=make_remove_handler(idx),
-                            ),
-                        ],
-                    ),
-                )
-            preview_items_row.controls.append(chip)
-
-        preview_bar.visible = True
-        sync_composer_controls()
-
-    def clear_attachment(e=None):
-        attachments.clear()
-        refresh_preview_bar()
-        if e is not None:
-            page.update()
-
-    preview_bar = ft.Container(
-        visible=False,
-        padding=ft.Padding(left=12, right=8, top=6, bottom=6),
-        border_radius=14,
-        bgcolor=ft.Colors.SURFACE_CONTAINER,
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
-        content=ft.Column(
-            spacing=6,
-            tight=True,
-            controls=[
-                ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    controls=[
-                        preview_summary_text,
-                        ft.IconButton(
-                            icon=ft.Icons.CLOSE_ROUNDED,
-                            tooltip="Clear all attachments",
-                            on_click=clear_attachment,
-                        ),
-                    ],
-                ),
-                preview_items_row,
-            ],
-        ),
-    )
-
-    file_picker = ft.FilePicker()
-    page.services.append(file_picker)
-
-    audio_recorder = None
-    try:
-        if hasattr(ft, "AudioRecorder"):
-            audio_recorder = ft.AudioRecorder()
-            page.services.append(audio_recorder)
-    except Exception:
-        audio_recorder = None
-
-    def _add_picked_files(files, kind: str):
-        if not files:
-            return
-        remaining = MAX_ATTACHMENTS - len(attachments)
-        if remaining <= 0:
-            return
-        existing_paths = {a["path"] for a in attachments}
-        added = 0
-        for chosen in files:
-            if added >= remaining:
-                break
-            if chosen.path and chosen.path not in existing_paths:
-                attachments.append(
-                    {
-                        "kind": kind,
-                        "path": chosen.path,
-                        "name": chosen.name or os.path.basename(chosen.path),
-                    }
-                )
-                existing_paths.add(chosen.path)
-                added += 1
-        if added > 0:
-            refresh_preview_bar()
-            page.update()
-
-    def close_drawer_if_open():
-        if drawer_state["open"]:
-            drawer_state["open"] = False
-            attach_drawer.visible = False
-            plus_btn.icon = ft.Icons.ADD_ROUNDED
-
-    def toggle_attach_drawer(e=None):
-        drawer_state["open"] = not drawer_state["open"]
-        attach_drawer.visible = drawer_state["open"]
-        plus_btn.icon = ft.Icons.CLOSE_ROUNDED if drawer_state["open"] else ft.Icons.ADD_ROUNDED
-        page.update()
-
-    async def pick_image(e):
-        close_drawer_if_open()
-        files = await file_picker.pick_files(
-            allow_multiple=True,
-            file_type=ft.FilePickerFileType.IMAGE,
-        )
-        _add_picked_files(files, "image")
-
-    async def pick_document(e):
-        close_drawer_if_open()
-        files = await file_picker.pick_files(
-            allow_multiple=True,
-            file_type=ft.FilePickerFileType.CUSTOM,
-            allowed_extensions=SUPPORTED_DOC_EXTENSIONS,
-        )
-        _add_picked_files(files, "doc")
-
-    def _stop_recording_timer():
-        ev = recording_state.get("stop_event")
-        if ev is not None:
-            ev.set()
-            recording_state["stop_event"] = None
-
-    async def _run_recording_timer(ev: threading.Event):
-        while not ev.is_set() and recording_state["active"]:
-            await asyncio.sleep(1.0)
-            if ev.is_set() or not recording_state["active"]:
-                break
-            recording_state["seconds"] += 1
-            sync_header_state()
-            try:
-                page.update()
-            except Exception:
-                break
-
-    async def toggle_voice_recording(e):
-        close_drawer_if_open()
-        if audio_recorder is None:
-            files = await file_picker.pick_files(
-                allow_multiple=False,
-                file_type=ft.FilePickerFileType.AUDIO,
-            )
-            _add_picked_files(files, "audio")
-            return
-
-        try:
-            if not recording_state["active"]:
-                stop_any_active_audio(reset_position=True)
-                rec_path = new_voice_note_path()
-                await audio_recorder.start_recording(output_path=rec_path)
-                stop_ev = threading.Event()
-                recording_state["active"] = True
-                recording_state["path"] = rec_path
-                recording_state["seconds"] = 0
-                recording_state["stop_event"] = stop_ev
-                mic_inline_btn.icon = ft.Icons.STOP_CIRCLE_ROUNDED
-                mic_inline_btn.icon_color = ft.Colors.ERROR
-                sync_header_state("Recording 00:00...")
-                page.run_task(_run_recording_timer, stop_ev)
-                page.update()
-            else:
-                _stop_recording_timer()
-                saved_path = await audio_recorder.stop_recording()
-                target_path = saved_path or recording_state.get("path")
-                rec_secs = recording_state["seconds"]
-                recording_state["active"] = False
-                recording_state["path"] = None
-                recording_state["seconds"] = 0
-                mic_inline_btn.icon = ft.Icons.MIC_ROUNDED
-                mic_inline_btn.icon_color = ft.Colors.PRIMARY
-                sync_header_state()
-                if (
-                    target_path
-                    and os.path.exists(target_path)
-                    and os.path.getsize(target_path) > 256
-                    and len(attachments) < MAX_ATTACHMENTS
-                ):
-                    base_name = os.path.basename(target_path)
-                    label = f"{base_name} ({rec_secs}s)" if rec_secs > 0 else base_name
-                    attachments.append(
-                        {
-                            "kind": "audio",
-                            "path": target_path,
-                            "name": label,
-                        }
-                    )
-                    refresh_preview_bar()
-                else:
-                    show_snack("Mic recording empty thi—audio file pick kar le bhai.")
-                    files = await file_picker.pick_files(
-                        allow_multiple=False,
-                        file_type=ft.FilePickerFileType.AUDIO,
-                    )
-                    _add_picked_files(files, "audio")
-                page.update()
-        except Exception:
-            _stop_recording_timer()
-            recording_state["active"] = False
-            recording_state["path"] = None
-            recording_state["seconds"] = 0
-            mic_inline_btn.icon = ft.Icons.MIC_ROUNDED
-            mic_inline_btn.icon_color = ft.Colors.PRIMARY
-            sync_header_state()
-            files = await file_picker.pick_files(
-                allow_multiple=False,
-                file_type=ft.FilePickerFileType.AUDIO,
-            )
-            _add_picked_files(files, "audio")
-
     def maybe_add_day_divider(date_iso: str | None):
         day_label = format_chat_day_label(date_iso or current_date_iso())
         if last_rendered_day["label"] == day_label:
@@ -1381,6 +1193,8 @@ def main(page: ft.Page):
         ts_text: str,
         fg_color,
         is_user: bool = False,
+        msg_index: int | None = None,
+        is_starred: bool = False,
         speak_text: str | None = None,
         pin_text: str | None = None,
         copy_text: str | None = None,
@@ -1397,6 +1211,18 @@ def main(page: ft.Page):
                     tooltip="Retry sending",
                     style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                     on_click=on_retry,
+                )
+            )
+
+        if msg_index is not None:
+            footer_controls.append(
+                ft.IconButton(
+                    icon=ft.Icons.STAR_ROUNDED if is_starred else ft.Icons.STAR_OUTLINE_ROUNDED,
+                    icon_size=14,
+                    icon_color=ft.Colors.AMBER if is_starred else ft.Colors.with_opacity(0.75, fg_color),
+                    tooltip="Star / Unstar message",
+                    style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+                    on_click=lambda e, idx=msg_index: toggle_star_index(idx),
                 )
             )
 
@@ -1420,7 +1246,7 @@ def main(page: ft.Page):
                     icon_color=ft.Colors.with_opacity(0.75, fg_color),
                     tooltip="Save to Dikshu Memory",
                     style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
-                    on_click=lambda e, t=pin_text: add_memory_note(t),
+                    on_click=lambda e, t=pin_text: add_memory_note(t, check_conflict=True),
                 )
             )
 
@@ -1726,6 +1552,8 @@ def main(page: ft.Page):
         audios: list[dict] | None = None,
         timestamp: str | None = None,
         date_iso: str | None = None,
+        msg_index: int | None = None,
+        is_starred: bool = False,
         is_cid_case: bool = False,
         is_error_reply: bool = False,
         is_search_match: bool = False,
@@ -1806,6 +1634,8 @@ def main(page: ft.Page):
                     ts_str,
                     fg_color,
                     is_user=is_user,
+                    msg_index=msg_index,
+                    is_starred=is_starred,
                     speak_text=clean_text if allow_speak else None,
                     pin_text=clean_text if allow_pin else None,
                     copy_text=clean_text if allow_copy else None,
@@ -1826,8 +1656,6 @@ def main(page: ft.Page):
                 row_key=row_key,
             )
         )
-        if not row_key:
-            assign_last_item_key()
         return txt_control
 
     def stop_active_stream(e=None):
@@ -1881,7 +1709,6 @@ def main(page: ft.Page):
             controls=[bubble_container],
         )
         chat_list.controls.append(row_control)
-        assign_last_item_key()
         page.run_task(force_scroll_bottom, True)
 
         stop_event = threading.Event()
@@ -1946,13 +1773,13 @@ def main(page: ft.Page):
                 ]
             elif stream_state["text_ctrl"] is not None:
                 stream_state["text_ctrl"].value = clean_partial
-            assign_last_item_key()
             if not user_is_scrolled_up["flag"]:
                 page.run_task(force_scroll_bottom, False)
 
         def finish_with_text(
             final_text: str,
             ts_str: str | None = None,
+            msg_index: int | None = None,
             is_cid: bool = False,
             is_error: bool = False,
             on_retry=None,
@@ -1978,6 +1805,8 @@ def main(page: ft.Page):
                         reply_ts,
                         fg_color,
                         is_user=False,
+                        msg_index=msg_index,
+                        is_starred=(msg_index in starred_indices) if msg_index is not None else False,
                         speak_text=clean_final if not is_error else None,
                         pin_text=clean_final if not is_error else None,
                         copy_text=clean_final,
@@ -2005,7 +1834,6 @@ def main(page: ft.Page):
                     width=MAX_BUBBLE_WIDTH,
                 )
             ]
-            assign_last_item_key()
             page.run_task(force_scroll_bottom, True)
 
         page.run_task(animate_wave)
@@ -2015,6 +1843,7 @@ def main(page: ft.Page):
         chat_list.controls.clear()
         last_rendered_day["label"] = None
         search_q = chat_search_state["query"]
+        starred_only = chat_search_state["starred_only"]
         chat_search_state["match_keys"] = []
         chat_search_state["current_idx"] = -1
 
@@ -2022,7 +1851,7 @@ def main(page: ft.Page):
             (m.get("date") for m in chat_history if m.get("date")),
             current_date_iso(),
         )
-        if not chat_history and not search_q:
+        if not chat_history and not search_q and not starred_only:
             chat_list.controls.append(hero_intro_card)
         add_bubble(STARTER_GREETING, is_user=False, date_iso=first_saved_date)
 
@@ -2038,9 +1867,12 @@ def main(page: ft.Page):
                     text = repair_mojibake(p["text"])
                     break
             if text:
-                is_match = bool(search_q) and (search_q in text.lower())
-                row_key = f"search_match_{idx}" if is_match else None
-                if row_key:
+                is_starred = idx in starred_indices
+                text_matches = (not search_q) or (search_q in text.lower())
+                star_matches = (not starred_only) or is_starred
+                is_highlighted = bool(search_q or starred_only) and text_matches and star_matches
+                row_key = f"search_match_{idx}" if is_highlighted else f"msg_row_{idx}"
+                if is_highlighted:
                     match_keys.append(row_key)
                 is_err = (role != "user") and text.startswith("Arey yaar, network hang ho gaya")
                 is_cid = (not is_err) and ("Pehli Nazar:" in text and "Final Verdict:" in text)
@@ -2049,14 +1881,16 @@ def main(page: ft.Page):
                     is_user=(role == "user"),
                     timestamp=saved_ts,
                     date_iso=saved_date,
+                    msg_index=idx,
+                    is_starred=is_starred,
                     is_cid_case=is_cid,
                     is_error_reply=is_err,
-                    is_search_match=is_match,
+                    is_search_match=is_highlighted,
                     row_key=row_key,
                 )
 
         chat_search_state["match_keys"] = match_keys
-        if search_q:
+        if search_q or starred_only:
             chat_search_count_text.value = (
                 f"0/{len(match_keys)}" if match_keys else "0 matches"
             )
@@ -2067,15 +1901,16 @@ def main(page: ft.Page):
             prev_match_btn.disabled = True
             next_match_btn.disabled = True
 
-        assign_last_item_key()
         sync_composer_controls()
-        if not search_q:
+        if not search_q and not starred_only:
             page.run_task(force_scroll_bottom, True)
 
     def clear_chat(e):
         stop_any_active_audio(reset_position=True)
         chat_history.clear()
         save_history(chat_history)
+        starred_indices.clear()
+        save_starred_indices([])
         cleanup_voice_recordings()
         clear_attachment()
         suggested_memory_state["note"] = None
@@ -2213,12 +2048,388 @@ def main(page: ft.Page):
         ],
     )
 
+    # === MAIN SECTION 4: COMPOSER, GUARDRAILS & SSE STREAM PIPELINE ===
+    lens_row = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO, controls=[])
+
+    def select_reply_lens(lens_key: str):
+        active_lens_state["key"] = lens_key
+        cid_mode_state["active"] = lens_key == "CID Dossier"
+        refresh_lens_row()
+        sync_header_state()
+        page.update()
+
+    def refresh_lens_row():
+        lens_row.controls.clear()
+        for key, short_label, _ in REPLY_LENSES:
+            is_selected = active_lens_state["key"] == key
+            lens_row.controls.append(
+                ft.Container(
+                    padding=ft.Padding(left=10, right=10, top=5, bottom=5),
+                    border_radius=14,
+                    bgcolor=ft.Colors.PRIMARY_CONTAINER if is_selected else ft.Colors.SURFACE_CONTAINER,
+                    border=ft.Border.all(
+                        1,
+                        ft.Colors.PRIMARY if is_selected else ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE),
+                    ),
+                    on_click=lambda e, k=key: select_reply_lens(k),
+                    content=ft.Text(
+                        short_label,
+                        size=11,
+                        weight=ft.FontWeight.W_600 if is_selected else ft.FontWeight.NORMAL,
+                        color=ft.Colors.ON_PRIMARY_CONTAINER if is_selected else ft.Colors.ON_SURFACE,
+                    ),
+                )
+            )
+
+    preview_items_row = ft.Row(
+        spacing=8,
+        scroll=ft.ScrollMode.AUTO,
+        expand=True,
+    )
+    preview_summary_text = ft.Text(
+        "",
+        size=12,
+        weight=ft.FontWeight.W_500,
+    )
+
+    vibe_row = ft.Row(
+        spacing=6,
+        scroll=ft.ScrollMode.AUTO,
+        controls=[],
+    )
+    plus_btn = ft.IconButton(
+        icon=ft.Icons.ADD_ROUNDED,
+        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        tooltip="More options & attachments",
+    )
+    user_input = ft.TextField(
+        hint_text="Message Dikshu...",
+        expand=True,
+        border=ft.OutlineInputBorder(border_radius=24),
+        content_padding=ft.Padding(left=14, right=14, top=10, bottom=10),
+    )
+    mic_inline_btn = ft.IconButton(
+        icon=ft.Icons.MIC_ROUNDED,
+        icon_color=ft.Colors.PRIMARY,
+        tooltip="Record or Attach Voice Note",
+    )
+    send_btn = ft.IconButton(
+        visible=False,
+        icon=ft.Icons.SEND_ROUNDED,
+        icon_color=ft.Colors.PRIMARY,
+        tooltip="Send message",
+    )
+    cid_drawer_btn = ft.IconButton(
+        icon=ft.Icons.SEARCH_ROUNDED,
+        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        tooltip="Toggle CID Case Mode",
+    )
+
     def set_inputs_enabled(enabled: bool):
         user_input.disabled = not enabled
         send_btn.disabled = not enabled
         mic_inline_btn.disabled = not enabled
         plus_btn.disabled = not enabled
         cid_drawer_btn.disabled = not enabled
+
+    def sync_composer_controls():
+        has_text = bool((user_input.value or "").strip())
+        has_att = bool(attachments)
+        show_send = has_text or has_att
+        send_btn.visible = show_send
+        mic_inline_btn.visible = not show_send
+        vibe_row.visible = (not has_text) and (len(chat_history) <= 2)
+
+    def refresh_preview_bar():
+        preview_items_row.controls.clear()
+        if not attachments:
+            preview_bar.visible = False
+            sync_composer_controls()
+            return
+
+        img_count = sum(1 for a in attachments if a["kind"] == "image")
+        doc_count = sum(1 for a in attachments if a["kind"] == "doc")
+        aud_count = sum(1 for a in attachments if a["kind"] == "audio")
+        parts_label = []
+        if img_count:
+            parts_label.append(f"{img_count} photo{'s' if img_count > 1 else ''}")
+        if doc_count:
+            parts_label.append(f"{doc_count} doc{'s' if doc_count > 1 else ''}")
+        if aud_count:
+            parts_label.append(f"{aud_count} voice note{'s' if aud_count > 1 else ''}")
+        preview_summary_text.value = (
+            f"Selected ({len(attachments)}/{MAX_ATTACHMENTS}): " + ", ".join(parts_label)
+        )
+
+        for idx, item in enumerate(attachments):
+            def make_remove_handler(i: int):
+                def _remove(e):
+                    if 0 <= i < len(attachments):
+                        attachments.pop(i)
+                        refresh_preview_bar()
+                        page.update()
+                return _remove
+
+            if item["kind"] == "image":
+                chip = ft.Container(
+                    width=62,
+                    height=62,
+                    border_radius=12,
+                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                    content=ft.Stack(
+                        expand=True,
+                        controls=[
+                            ft.Image(
+                                src=item["path"],
+                                width=62,
+                                height=62,
+                                fit=ft.BoxFit.COVER,
+                            ),
+                            ft.Container(
+                                right=2,
+                                top=2,
+                                bgcolor=ft.Colors.with_opacity(0.68, ft.Colors.BLACK),
+                                border_radius=10,
+                                padding=2,
+                                content=ft.Icon(
+                                    icon=ft.Icons.CLOSE_ROUNDED,
+                                    size=14,
+                                    color=ft.Colors.WHITE,
+                                ),
+                                on_click=make_remove_handler(idx),
+                            ),
+                        ],
+                    ),
+                )
+            else:
+                icon_name = (
+                    ft.Icons.MIC_ROUNDED if item["kind"] == "audio" else ft.Icons.DESCRIPTION_ROUNDED
+                )
+                chip = ft.Container(
+                    padding=ft.Padding(left=8, right=6, top=6, bottom=6),
+                    border_radius=12,
+                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+                    border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
+                    content=ft.Row(
+                        spacing=6,
+                        tight=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(
+                                icon=icon_name,
+                                size=20,
+                                color=ft.Colors.PRIMARY,
+                            ),
+                            ft.Text(
+                                item["name"],
+                                size=12,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                                width=95,
+                            ),
+                            ft.Icon(
+                                icon=ft.Icons.CLOSE_ROUNDED,
+                                size=15,
+                                on_click=make_remove_handler(idx),
+                            ),
+                        ],
+                    ),
+                )
+            preview_items_row.controls.append(chip)
+
+        preview_bar.visible = True
+        sync_composer_controls()
+
+    def clear_attachment(e=None):
+        attachments.clear()
+        refresh_preview_bar()
+        if e is not None:
+            page.update()
+
+    preview_bar = ft.Container(
+        visible=False,
+        padding=ft.Padding(left=12, right=8, top=6, bottom=6),
+        border_radius=14,
+        bgcolor=ft.Colors.SURFACE_CONTAINER,
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
+        content=ft.Column(
+            spacing=6,
+            tight=True,
+            controls=[
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        preview_summary_text,
+                        ft.IconButton(
+                            icon=ft.Icons.CLOSE_ROUNDED,
+                            tooltip="Clear all attachments",
+                            on_click=clear_attachment,
+                        ),
+                    ],
+                ),
+                preview_items_row,
+            ],
+        ),
+    )
+
+    file_picker = ft.FilePicker()
+    page.services.append(file_picker)
+
+    audio_recorder = None
+    try:
+        if hasattr(ft, "AudioRecorder"):
+            audio_recorder = ft.AudioRecorder()
+            page.services.append(audio_recorder)
+    except Exception:
+        audio_recorder = None
+
+    def _add_picked_files(files, kind: str):
+        if not files:
+            return
+        remaining = MAX_ATTACHMENTS - len(attachments)
+        if remaining <= 0:
+            show_snack(f"Max {MAX_ATTACHMENTS} attachments allowed bhai.")
+            return
+        existing_paths = {a["path"] for a in attachments}
+        added = 0
+        for chosen in files:
+            if added >= remaining:
+                break
+            if not chosen.path or chosen.path in existing_paths:
+                continue
+            ok, guard_err = validate_attachment_guardrails(chosen.path, kind)
+            if not ok:
+                show_snack(guard_err or "File guardrail rejected.", duration=2400)
+                continue
+            attachments.append(
+                {
+                    "kind": kind,
+                    "path": chosen.path,
+                    "name": chosen.name or os.path.basename(chosen.path),
+                }
+            )
+            existing_paths.add(chosen.path)
+            added += 1
+        if added > 0:
+            refresh_preview_bar()
+            page.update()
+
+    def close_drawer_if_open():
+        if drawer_state["open"]:
+            drawer_state["open"] = False
+            attach_drawer.visible = False
+            plus_btn.icon = ft.Icons.ADD_ROUNDED
+
+    def toggle_attach_drawer(e=None):
+        drawer_state["open"] = not drawer_state["open"]
+        attach_drawer.visible = drawer_state["open"]
+        plus_btn.icon = ft.Icons.CLOSE_ROUNDED if drawer_state["open"] else ft.Icons.ADD_ROUNDED
+        page.update()
+
+    async def pick_image(e):
+        close_drawer_if_open()
+        files = await file_picker.pick_files(
+            allow_multiple=True,
+            file_type=ft.FilePickerFileType.IMAGE,
+        )
+        _add_picked_files(files, "image")
+
+    async def pick_document(e):
+        close_drawer_if_open()
+        files = await file_picker.pick_files(
+            allow_multiple=True,
+            file_type=ft.FilePickerFileType.CUSTOM,
+            allowed_extensions=SUPPORTED_DOC_EXTENSIONS,
+        )
+        _add_picked_files(files, "doc")
+
+    def _stop_recording_timer():
+        ev = recording_state.get("stop_event")
+        if ev is not None:
+            ev.set()
+            recording_state["stop_event"] = None
+
+    async def _run_recording_timer(ev: threading.Event):
+        while not ev.is_set() and recording_state["active"]:
+            await asyncio.sleep(1.0)
+            if ev.is_set() or not recording_state["active"]:
+                break
+            recording_state["seconds"] += 1
+            sync_header_state()
+            try:
+                page.update()
+            except Exception:
+                break
+
+    async def toggle_voice_recording(e):
+        close_drawer_if_open()
+        if audio_recorder is None:
+            files = await file_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.AUDIO,
+            )
+            _add_picked_files(files, "audio")
+            return
+
+        try:
+            if not recording_state["active"]:
+                stop_any_active_audio(reset_position=True)
+                rec_path = new_voice_note_path()
+                await audio_recorder.start_recording(output_path=rec_path)
+                stop_ev = threading.Event()
+                recording_state["active"] = True
+                recording_state["path"] = rec_path
+                recording_state["seconds"] = 0
+                recording_state["stop_event"] = stop_ev
+                mic_inline_btn.icon = ft.Icons.STOP_CIRCLE_ROUNDED
+                mic_inline_btn.icon_color = ft.Colors.ERROR
+                sync_header_state("Recording 00:00...")
+                page.run_task(_run_recording_timer, stop_ev)
+                page.update()
+            else:
+                _stop_recording_timer()
+                saved_path = await audio_recorder.stop_recording()
+                target_path = saved_path or recording_state.get("path")
+                rec_secs = recording_state["seconds"]
+                recording_state["active"] = False
+                recording_state["path"] = None
+                recording_state["seconds"] = 0
+                mic_inline_btn.icon = ft.Icons.MIC_ROUNDED
+                mic_inline_btn.icon_color = ft.Colors.PRIMARY
+                sync_header_state()
+                ok, _ = validate_attachment_guardrails(target_path or "", "audio")
+                if target_path and ok and len(attachments) < MAX_ATTACHMENTS:
+                    base_name = os.path.basename(target_path)
+                    label = f"{base_name} ({rec_secs}s)" if rec_secs > 0 else base_name
+                    attachments.append(
+                        {
+                            "kind": "audio",
+                            "path": target_path,
+                            "name": label,
+                        }
+                    )
+                    refresh_preview_bar()
+                else:
+                    show_snack("Mic recording empty thi—audio file pick kar le bhai.")
+                    files = await file_picker.pick_files(
+                        allow_multiple=False,
+                        file_type=ft.FilePickerFileType.AUDIO,
+                    )
+                    _add_picked_files(files, "audio")
+                page.update()
+        except Exception:
+            _stop_recording_timer()
+            recording_state["active"] = False
+            recording_state["path"] = None
+            recording_state["seconds"] = 0
+            mic_inline_btn.icon = ft.Icons.MIC_ROUNDED
+            mic_inline_btn.icon_color = ft.Colors.PRIMARY
+            sync_header_state()
+            files = await file_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.AUDIO,
+            )
+            _add_picked_files(files, "audio")
 
     def _prepare_user_parts(
         user_text: str,
@@ -2242,7 +2453,7 @@ def main(page: ft.Page):
                     }
                 )
             except Exception as ex:
-                return None, f"`{img.get('name', 'Photo')}` read nahi ho payi bhai! (Error: {ex})"
+                return None, f"`{img.get('name', 'Photo')}` read nahi ho payi bhai! ({ex})"
 
         for doc in doc_items:
             doc_parts, doc_err = build_document_gemini_parts(doc["path"])
@@ -2262,7 +2473,7 @@ def main(page: ft.Page):
                     }
                 )
             except Exception as ex:
-                return None, f"`{aud.get('name', 'Voice Note')}` read nahi ho paya bhai! (Error: {ex})"
+                return None, f"`{aud.get('name', 'Voice Note')}` read nahi ho payi bhai! ({ex})"
 
         if img_items and doc_items:
             default_prompt = (
@@ -2370,7 +2581,6 @@ def main(page: ft.Page):
             save_history(sanitize_history_entries(chat_history))
         if chat_list.controls:
             chat_list.controls.pop()
-            assign_last_item_key()
 
         user_is_scrolled_up["flag"] = False
         scroll_down_btn.visible = False
@@ -2389,6 +2599,7 @@ def main(page: ft.Page):
             last_request_cache["user_date"],
             last_request_cache["use_cid"],
             last_request_cache.get("lens_key", "Normal"),
+            None,
             stop_event,
             update_streaming_text,
             finish_with_text,
@@ -2403,6 +2614,7 @@ def main(page: ft.Page):
         user_date: str,
         use_cid: bool,
         lens_key: str,
+        user_msg_idx: int | None,
         stop_event: threading.Event,
         update_streaming_text,
         finish_with_text,
@@ -2440,12 +2652,15 @@ def main(page: ft.Page):
                     "date": user_date,
                 }
             )
+            user_msg_idx = len(chat_history) - 1
             save_history(sanitize_history_entries(chat_history))
 
         active_key = load_api_key()
         if not active_key:
+            if user_text and not batch_attachments:
+                queue_message_draft(user_text, lens_key)
             finish_with_text(
-                "GEMINI_API_KEY set nahi hai bhai! Upar key icon tap karke key daal ya .env mein set kar.",
+                "GEMINI_API_KEY set nahi hai bhai! Draft queue mein save kar diya hai—key set karke 'Send Next' daba de.",
                 is_error=True,
             )
             stop_event.set()
@@ -2470,6 +2685,7 @@ def main(page: ft.Page):
             ]
             budgeted_contents[-1] = last_msg
 
+        lens_cfg = get_lens_generation_config(lens_key, use_cid=use_cid)
         payload = {
             "system_instruction": {
                 "parts": [
@@ -2484,8 +2700,8 @@ def main(page: ft.Page):
             },
             "contents": budgeted_contents,
             "generationConfig": {
-                "maxOutputTokens": 240 if use_cid else 200,
-                "temperature": 0.85,
+                "maxOutputTokens": lens_cfg["maxOutputTokens"],
+                "temperature": lens_cfg["temperature"],
             },
         }
 
@@ -2548,8 +2764,15 @@ def main(page: ft.Page):
                         "date": reply_date,
                     }
                 )
+                reply_idx = len(chat_history) - 1
                 save_history(sanitize_history_entries(chat_history))
-                finish_with_text(clean_reply, reply_ts, is_cid=use_cid, is_error=False)
+                finish_with_text(
+                    clean_reply,
+                    reply_ts,
+                    msg_index=reply_idx,
+                    is_cid=use_cid,
+                    is_error=False,
+                )
                 success = True
                 break
             except Exception as ex:
@@ -2562,10 +2785,12 @@ def main(page: ft.Page):
         if not success:
             err_ts = current_timestamp()
             err_date = current_date_iso()
+            if not cancel_ev.is_set() and user_text and not batch_attachments:
+                queue_message_draft(user_text, lens_key)
             err_msg = (
                 "Generation stopped bhai."
                 if cancel_ev.is_set()
-                else f"Arey yaar, network hang ho gaya lagta hai! (Error: {last_err})"
+                else f"Arey yaar, network hang ho gaya lagta hai! Draft queue mein bhi save kar diya. (Error: {last_err})"
             )
             chat_history.append(
                 {
@@ -2575,10 +2800,12 @@ def main(page: ft.Page):
                     "date": err_date,
                 }
             )
+            err_idx = len(chat_history) - 1
             save_history(sanitize_history_entries(chat_history))
             finish_with_text(
                 err_msg,
                 err_ts,
+                msg_index=err_idx,
                 is_cid=False,
                 is_error=not cancel_ev.is_set(),
                 on_retry=retry_last_turn if not cancel_ev.is_set() else None,
@@ -2603,8 +2830,10 @@ def main(page: ft.Page):
         if not text and not batch_attachments:
             return
 
-        if chat_search_state["open"] or chat_search_state["query"]:
+        if chat_search_state["open"] or chat_search_state["query"] or chat_search_state["starred_only"]:
             chat_search_state["query"] = ""
+            chat_search_state["starred_only"] = False
+            starred_filter_btn.icon_color = ft.Colors.ON_SURFACE_VARIANT
             chat_search_state["match_keys"] = []
             chat_search_state["current_idx"] = -1
             chat_search_field.value = ""
@@ -2653,6 +2882,7 @@ def main(page: ft.Page):
         stream_control["active"] = True
         set_inputs_enabled(False)
 
+        predicted_user_idx = len(chat_history)
         add_bubble(
             text,
             is_user=True,
@@ -2661,6 +2891,8 @@ def main(page: ft.Page):
             audios=aud_list,
             timestamp=user_ts,
             date_iso=user_date,
+            msg_index=predicted_user_idx,
+            is_starred=(predicted_user_idx in starred_indices),
         )
         stop_event, update_streaming_text, finish_with_text = create_typing_wave_bubble(cancel_ev)
         sync_composer_controls()
@@ -2675,6 +2907,7 @@ def main(page: ft.Page):
             user_date,
             use_cid,
             lens_key,
+            predicted_user_idx,
             stop_event,
             update_streaming_text,
             finish_with_text,
@@ -2690,6 +2923,7 @@ def main(page: ft.Page):
         page.update()
 
     refresh_lens_row()
+    sync_draft_queue_bar()
     vibe_row.controls = [
         ft.Container(
             padding=ft.Padding(left=11, right=11, top=6, bottom=6),
@@ -2767,6 +3001,7 @@ def main(page: ft.Page):
             tight=True,
             controls=[
                 telemetry_hud.container,
+                draft_queue_bar,
                 suggest_memory_bar,
                 lens_row,
                 vibe_row,

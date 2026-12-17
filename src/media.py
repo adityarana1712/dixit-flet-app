@@ -1,3 +1,4 @@
+# === MEDIA SECTION 1: CONSTANTS & SIZE/TYPE GUARDRAILS ===
 import base64
 import io
 import mimetypes
@@ -19,6 +20,13 @@ SUPPORTED_DOC_EXTENSIONS = [
     "docx",
 ]
 
+SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+SUPPORTED_AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".ogg"}
+
+MAX_IMAGE_BYTES = 12 * 1024 * 1024   # 12 MB raw before resize
+MAX_DOC_BYTES = 8 * 1024 * 1024      # 8 MB
+MAX_AUDIO_BYTES = 10 * 1024 * 1024   # 10 MB
+
 MAX_CONTEXT_MESSAGES = 12
 MAX_CONTEXT_CHARS = 14000
 INLINE_MEDIA_WEIGHT_CHARS = 2400
@@ -35,7 +43,47 @@ def format_file_size(path: str | None) -> str:
     return f"{size / (1024 * 1024):.1f} MB"
 
 
+def validate_attachment_guardrails(path: str, kind: str) -> tuple[bool, str | None]:
+    """Checks file existence, type/extension, and size limits before encoding."""
+    if not path or not os.path.exists(path):
+        return False, "File path exist nahi karta bhai."
+
+    name = os.path.basename(path)
+    ext = os.path.splitext(name.lower())[1]
+    try:
+        size = os.path.getsize(path)
+    except OSError as ex:
+        return False, f"`{name}` ka size check nahi ho paya: {ex}"
+
+    if size <= 0:
+        return False, f"`{name}` empty file hai (0 bytes)."
+
+    if kind == "image":
+        if ext and ext not in SUPPORTED_IMAGE_EXTS:
+            return False, f"`{name}` unsupported image format hai ({ext})."
+        if size > MAX_IMAGE_BYTES:
+            return False, f"`{name}` ({format_file_size(path)}) 12 MB limit se badi hai."
+    elif kind == "doc":
+        allowed = {f".{e}" for e in SUPPORTED_DOC_EXTENSIONS}
+        if ext not in allowed:
+            return False, f"`{name}` unsupported document type hai ({ext or 'unknown'})."
+        if size > MAX_DOC_BYTES:
+            return False, f"`{name}` ({format_file_size(path)}) 8 MB document limit se badi hai."
+    elif kind == "audio":
+        if ext and ext not in SUPPORTED_AUDIO_EXTS:
+            return False, f"`{name}` unsupported audio format hai ({ext})."
+        if size > MAX_AUDIO_BYTES:
+            return False, f"`{name}` ({format_file_size(path)}) 10 MB voice note limit se badi hai."
+
+    return True, None
+
+
+# === MEDIA SECTION 2: ENCODING & DOCUMENT EXTRACTION ===
 def encode_image_file(path: str, max_dim: int = 1280) -> tuple[str, str]:
+    ok, err = validate_attachment_guardrails(path, "image")
+    if not ok:
+        raise ValueError(err or "Invalid image attachment")
+
     mime_type, _ = mimetypes.guess_type(path)
     mime_type = mime_type or "image/jpeg"
 
@@ -64,6 +112,10 @@ def encode_image_file(path: str, max_dim: int = 1280) -> tuple[str, str]:
 
 
 def encode_audio_file(path: str) -> tuple[str, str]:
+    ok, err = validate_attachment_guardrails(path, "audio")
+    if not ok:
+        raise ValueError(err or "Invalid audio attachment")
+
     mime_type, _ = mimetypes.guess_type(path)
     if not mime_type:
         ext = os.path.splitext(path.lower())[1]
@@ -82,8 +134,9 @@ def encode_audio_file(path: str) -> tuple[str, str]:
 
 
 def build_document_gemini_parts(path: str, max_chars: int = 12000) -> tuple[list[dict] | None, str | None]:
-    if not path or not os.path.exists(path):
-        return None, "Document file nahi mili bhai!"
+    ok, err = validate_attachment_guardrails(path, "doc")
+    if not ok:
+        return None, err or "Invalid document attachment"
 
     name = os.path.basename(path)
     ext = os.path.splitext(name.lower())[1]
@@ -131,6 +184,7 @@ def build_document_gemini_parts(path: str, max_chars: int = 12000) -> tuple[list
         return None, f"`{name}` read karne mein error aaya: {ex}"
 
 
+# === MEDIA SECTION 3: SMART CONTEXT BUDGETING ===
 def estimate_message_weight(msg: dict, media_weight: int = INLINE_MEDIA_WEIGHT_CHARS) -> int:
     weight = 0
     for part in msg.get("parts", []):

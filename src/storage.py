@@ -1,11 +1,13 @@
+# === STORAGE SECTION 1: ATOMIC JSON WRITES & HTTP SESSION ===
 import json
 import os
+import tempfile
 import time
 from datetime import datetime
 
 import requests
 
-from persona import MAX_MEMORIES
+from persona import MAX_MEMORIES, tokenize_relevance
 
 _SESSION: requests.Session | None = None
 
@@ -39,6 +41,25 @@ def _storage_file(filename: str) -> str:
     return os.path.join(get_app_storage_dir(), filename)
 
 
+def _atomic_write_json(target_path: str, payload) -> None:
+    parent = os.path.dirname(target_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".dixit_tmp_", suffix=".json", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def get_session() -> requests.Session:
     global _SESSION
     if _SESSION is None:
@@ -57,6 +78,7 @@ def reset_session() -> requests.Session:
     return _SESSION
 
 
+# === STORAGE SECTION 2: SANITIZATION & MEMORY CONFLICT/DEDUP ===
 def repair_mojibake(text: str) -> str:
     if not text:
         return text
@@ -115,6 +137,37 @@ def detect_memory_suggestion(user_text: str) -> str | None:
     return None
 
 
+def find_conflicting_memory(candidate: str, memories: list[str]) -> tuple[int, str] | None:
+    """Returns (index, existing_memory) if a near-duplicate or overlapping topic already exists."""
+    cand_clean = format_memory_snippet(candidate, limit=140).lower()
+    if not cand_clean:
+        return None
+    cand_tokens = tokenize_relevance(cand_clean)
+    if not cand_tokens:
+        return None
+
+    best_idx = -1
+    best_ratio = 0.0
+    for idx, existing in enumerate(memories):
+        ex_lower = existing.lower()
+        if ex_lower == cand_clean or cand_clean in ex_lower or ex_lower in cand_clean:
+            return idx, existing
+        ex_tokens = tokenize_relevance(ex_lower)
+        if not ex_tokens:
+            continue
+        overlap = len(cand_tokens & ex_tokens)
+        union = len(cand_tokens | ex_tokens)
+        jaccard = overlap / float(union) if union else 0.0
+        if overlap >= 2 and jaccard >= 0.45 and jaccard > best_ratio:
+            best_ratio = jaccard
+            best_idx = idx
+
+    if best_idx >= 0:
+        return best_idx, memories[best_idx]
+    return None
+
+
+# === STORAGE SECTION 3: KEYS, HISTORY, MEMORIES, STARS & DRAFT QUEUE ===
 def load_saved_device_key() -> str:
     path = _storage_file("dixit_api_key.json")
     try:
@@ -128,9 +181,7 @@ def load_saved_device_key() -> str:
 
 
 def save_device_key(api_key: str) -> None:
-    path = _storage_file("dixit_api_key.json")
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump({"api_key": (api_key or "").strip()}, fh, ensure_ascii=False, indent=2)
+    _atomic_write_json(_storage_file("dixit_api_key.json"), {"api_key": (api_key or "").strip()})
 
 
 def load_api_key() -> str:
@@ -184,7 +235,6 @@ def load_history() -> list:
 
 
 def save_history(history: list) -> None:
-    path = _storage_file("dixit_chat_history.json")
     serializable = []
     for msg in sanitize_history_entries(history):
         text_only_parts = [p for p in msg.get("parts", []) if "text" in p]
@@ -200,8 +250,7 @@ def save_history(history: list) -> None:
             item["date"] = msg["date"]
         serializable.append(item)
 
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(serializable, fh, ensure_ascii=False, indent=2)
+    _atomic_write_json(_storage_file("dixit_chat_history.json"), serializable)
 
 
 def load_memories() -> list[str]:
@@ -218,15 +267,58 @@ def load_memories() -> list[str]:
 
 
 def save_memories(memories: list[str]) -> None:
-    path = _storage_file("dixit_memory.json")
     cleaned = [repair_mojibake(str(m)).strip() for m in memories if str(m).strip()][:MAX_MEMORIES]
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(cleaned, fh, ensure_ascii=False, indent=2)
+    _atomic_write_json(_storage_file("dixit_memory.json"), cleaned)
 
 
+def load_starred_indices() -> list[int]:
+    path = _storage_file("dixit_starred.json")
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list):
+                return [int(i) for i in data if isinstance(i, int) and i >= 0]
+    except Exception:
+        pass
+    return []
+
+
+def save_starred_indices(indices: list[int]) -> None:
+    unique_sorted = sorted({int(i) for i in indices if isinstance(i, int) and i >= 0})
+    _atomic_write_json(_storage_file("dixit_starred.json"), unique_sorted)
+
+
+def load_draft_queue() -> list[dict]:
+    path = _storage_file("dixit_draft_queue.json")
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list):
+                return [d for d in data if isinstance(d, dict) and str(d.get("text", "")).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def save_draft_queue(drafts: list[dict]) -> None:
+    clean = [
+        {
+            "text": repair_mojibake(str(d.get("text", ""))).strip(),
+            "lens_key": str(d.get("lens_key", "Normal")),
+            "queued_at": str(d.get("queued_at", datetime.now().strftime("%I:%M %p"))),
+        }
+        for d in (drafts or [])
+        if isinstance(d, dict) and str(d.get("text", "")).strip()
+    ]
+    _atomic_write_json(_storage_file("dixit_draft_queue.json"), clean)
+
+
+# === STORAGE SECTION 4: BACKUP, TRANSCRIPT EXPORT, STATS & VOICE FILES ===
 def export_backup_json(memories: list[str], history: list) -> str:
     payload = {
-        "version": 12,
+        "version": 13,
         "exported_at": datetime.now().isoformat(),
         "memories": [repair_mojibake(m) for m in memories],
         "history": sanitize_history_entries(history),
@@ -276,13 +368,14 @@ def save_transcript_markdown_file(history: list) -> str:
     return out_path
 
 
-def compute_session_stats(history: list, memories: list[str]) -> dict[str, int]:
+def compute_session_stats(history: list, memories: list[str], starred_count: int = 0) -> dict[str, int]:
     user_msgs = sum(1 for m in history if m.get("role") == "user")
     bot_msgs = sum(1 for m in history if m.get("role") != "user")
     return {
         "user_messages": user_msgs,
         "bot_messages": bot_msgs,
         "memory_count": len(memories),
+        "starred_count": starred_count,
     }
 
 

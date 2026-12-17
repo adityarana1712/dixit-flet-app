@@ -1,3 +1,4 @@
+# === PERSONA SECTION 1: CONSTANTS, LENSES & PER-LENS TUNING ===
 import re
 from datetime import date, datetime
 
@@ -40,6 +41,14 @@ REPLY_LENSES: list[tuple[str, str, str | None]] = [
     ),
 ]
 
+LENS_TUNING_CONFIG: dict[str, dict[str, float | int]] = {
+    "Normal": {"temperature": 0.85, "maxOutputTokens": 650},
+    "CID Dossier": {"temperature": 0.65, "maxOutputTokens": 800},
+    "Roast": {"temperature": 0.95, "maxOutputTokens": 450},
+    "TL;DR": {"temperature": 0.45, "maxOutputTokens": 320},
+    "Action Plan": {"temperature": 0.60, "maxOutputTokens": 750},
+}
+
 _STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "what", "when", "where",
     "which", "have", "has", "had", "are", "was", "were", "will", "would", "could",
@@ -48,6 +57,16 @@ _STOPWORDS = {
 }
 
 
+def get_lens_generation_config(lens_key: str, use_cid: bool = False) -> dict[str, float | int]:
+    effective_key = "CID Dossier" if use_cid and lens_key == "Normal" else lens_key
+    cfg = LENS_TUNING_CONFIG.get(effective_key) or LENS_TUNING_CONFIG["Normal"]
+    return {
+        "temperature": float(cfg["temperature"]),
+        "maxOutputTokens": int(cfg["maxOutputTokens"]),
+    }
+
+
+# === PERSONA SECTION 2: TIME, AGE & CONTEXTUAL STARTERS ===
 def calculate_dixit_age(today: date | None = None) -> int:
     ref = today or date.today()
     years = ref.year - BIRTH_DATE.year
@@ -114,6 +133,7 @@ def get_contextual_starters(now: datetime | None = None) -> list[tuple[str, str]
     ]
 
 
+# === PERSONA SECTION 3: LENS APPLICATION & RELEVANCE-RANKED MEMORY ===
 def apply_reply_lens(lens_key: str, text: str) -> str:
     clean = (text or "").strip()
     if not clean:
