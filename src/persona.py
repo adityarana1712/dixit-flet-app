@@ -1,4 +1,5 @@
 # === PERSONA SECTION 1: CONSTANTS, LENSES & PER-LENS TUNING ===
+import random
 import re
 from datetime import date, datetime
 
@@ -42,11 +43,11 @@ REPLY_LENSES: list[tuple[str, str, str | None]] = [
 ]
 
 LENS_TUNING_CONFIG: dict[str, dict[str, float | int]] = {
-    "Normal": {"temperature": 0.85, "maxOutputTokens": 650},
-    "CID Dossier": {"temperature": 0.65, "maxOutputTokens": 800},
-    "Roast": {"temperature": 0.95, "maxOutputTokens": 450},
-    "TL;DR": {"temperature": 0.45, "maxOutputTokens": 320},
-    "Action Plan": {"temperature": 0.60, "maxOutputTokens": 750},
+    "Normal": {"temperature": 0.85, "maxOutputTokens": 1200},
+    "CID Dossier": {"temperature": 0.65, "maxOutputTokens": 1400},
+    "Roast": {"temperature": 0.92, "maxOutputTokens": 900},
+    "TL;DR": {"temperature": 0.45, "maxOutputTokens": 600},
+    "Action Plan": {"temperature": 0.60, "maxOutputTokens": 1400},
 }
 
 _STOPWORDS = {
@@ -66,7 +67,7 @@ def get_lens_generation_config(lens_key: str, use_cid: bool = False) -> dict[str
     }
 
 
-# === PERSONA SECTION 2: TIME, AGE & CONTEXTUAL STARTERS ===
+# === PERSONA SECTION 2: TIME, AGE, STARTERS, FOLLOW-UPS & RANDOM CHECK-INS ===
 def calculate_dixit_age(today: date | None = None) -> int:
     ref = today or date.today()
     years = ref.year - BIRTH_DATE.year
@@ -177,6 +178,36 @@ def build_followup_suggestions(last_reply: str, lens_key: str = "Normal") -> lis
     return suggestions[:3]
 
 
+def generate_random_checkin(
+    memories: list[str] | None = None,
+    now: datetime | None = None,
+) -> tuple[str, str]:
+    """Returns (label, message_text) for a random unprompted Dikshu check-in."""
+    current = now or datetime.now()
+    hour = current.hour
+    mem_hint = ""
+    if memories:
+        mem_hint = f" (Waise mujhe yaad aaya: {random.choice(memories[:5])})"
+
+    if 5 <= hour < 12:
+        pool = [
+            f"Oye Ashu! Subah-subah kya scene hai? Chai-nashta hua ya seedha kaam/padhai pe lag gaya?{mem_hint}",
+            "Bhai random check-in: aaj ka main target kya lock kiya hai tune?",
+        ]
+    elif 12 <= hour < 18:
+        pool = [
+            f"Kya haal hai bhai? Dopahar mein dimaag hang toh nahi ho raha?{mem_hint}",
+            "Random ping! Paani piya aur thoda break liya kya ya screen mein hi ghusa hua hai?",
+        ]
+    else:
+        pool = [
+            f"Arey bhai, raat ka kya scene chal raha hai? Overthinking toh nahi shuru ho gayi?{mem_hint}",
+            "Dikshu here on random night patrol—sab badhiya chal raha hai ya kuch share karna hai?",
+        ]
+
+    return ("Random Ping", random.choice(pool))
+
+
 # === PERSONA SECTION 3: LENS APPLICATION & RELEVANCE-RANKED MEMORY ===
 def apply_reply_lens(lens_key: str, text: str) -> str:
     clean = (text or "").strip()
@@ -223,7 +254,7 @@ def get_dynamic_system_prompt(
         f"Today's date is {today_str}, so you are currently {age} years old. "
         "Speak in natural, witty, grounded Hinglish (Hindi written in Roman script mixed with everyday English) "
         "like a real supportive brother/cousin—never robotic, preachy, or overly formal. "
-        "Keep replies concise, punchy, and practical unless detailed analysis is requested."
+        "Always finish every sentence, bullet, and checklist point completely—never cut off mid-word or mid-thought."
     )
 
     if cid_mode:

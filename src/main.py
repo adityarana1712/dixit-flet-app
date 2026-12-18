@@ -3,6 +3,7 @@ import asyncio
 import json
 import math
 import os
+import random
 import threading
 import time
 
@@ -27,6 +28,7 @@ from persona import (
     current_date_iso,
     current_timestamp,
     format_chat_day_label,
+    generate_random_checkin,
     get_ambient_status,
     get_contextual_starters,
     get_dynamic_system_prompt,
@@ -45,6 +47,7 @@ from storage import (
     load_api_key,
     load_draft_queue,
     load_history,
+    load_last_checkin_ts,
     load_memories,
     load_saved_device_key,
     load_starred_indices,
@@ -55,6 +58,7 @@ from storage import (
     save_device_key,
     save_draft_queue,
     save_history,
+    save_last_checkin_ts,
     save_memories,
     save_starred_indices,
     save_transcript_markdown_file,
@@ -62,12 +66,30 @@ from storage import (
 
 MAX_ATTACHMENTS = 15
 MAX_BUBBLE_WIDTH = 310
+ACTIVE_CHECKIN_MIN_SECONDS = 20 * 60
+ACTIVE_CHECKIN_MAX_SECONDS = 60 * 60
+AUTO_CHECKIN_COOLDOWN_SECONDS = 4 * 3600
 
 MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
 ]
+
+
+def _looks_incomplete_reply(text: str, finish_reason: str | None = None) -> bool:
+    if finish_reason == "MAX_TOKENS":
+        return True
+    stripped = (text or "").rstrip()
+    if not stripped:
+        return False
+    terminal_chars = (
+        ".", "!", "?", "…", ":", ";", ")", "]", "}", '"', "'",
+        "😄", "🔥", "✅", "📌",
+    )
+    if stripped.endswith(terminal_chars):
+        return False
+    return len(stripped) > 40
 
 
 class StreamTelemetryHUD:
@@ -847,7 +869,7 @@ def main(page: ft.Page):
         save_draft_queue(draft_queue)
         sync_draft_queue_bar()
 
-    # === MAIN SECTION 3: CHAT VIEWPORT, STARS, SEARCH JUMP & AUDIO ===
+    # === MAIN SECTION 3: CHAT VIEWPORT, STARS, SEARCH JUMP, AUDIO & RANDOM CHECK-INS ===
     async def scroll_to_bottom(e=None):
         user_is_scrolled_up["flag"] = False
         scroll_down_btn.visible = False
@@ -1658,6 +1680,54 @@ def main(page: ft.Page):
             )
         )
         return txt_control
+
+    def maybe_inject_random_checkin(force: bool = False):
+        now_epoch = time.time()
+        last_ts = load_last_checkin_ts()
+        if not force:
+            if (now_epoch - last_ts) < AUTO_CHECKIN_COOLDOWN_SECONDS:
+                return
+            if random.random() > 0.35:
+                return
+
+        _, checkin_msg = generate_random_checkin(memories=memories)
+        chat_history.append(
+            {
+                "role": "model",
+                "parts": [{"text": checkin_msg}],
+                "timestamp": current_timestamp(),
+                "date": current_date_iso(),
+            }
+        )
+        save_history(sanitize_history_entries(chat_history))
+        save_last_checkin_ts(now_epoch)
+
+    def trigger_manual_random_ping(e=None):
+        if stream_control["active"]:
+            return
+        maybe_inject_random_checkin(force=True)
+        render_saved_chat()
+        page.update()
+        page.run_task(force_scroll_bottom, True)
+
+    async def active_session_checkin_loop():
+        """Sends a random check-in while the app stays open on screen, respecting cooldowns."""
+        while True:
+            sleep_seconds = random.randint(ACTIVE_CHECKIN_MIN_SECONDS, ACTIVE_CHECKIN_MAX_SECONDS)
+            await asyncio.sleep(sleep_seconds)
+            if stream_control["active"] or recording_state["active"]:
+                continue
+            if chat_search_state["query"] or chat_search_state["starred_only"]:
+                continue
+            before_len = len(chat_history)
+            maybe_inject_random_checkin(force=False)
+            if len(chat_history) > before_len:
+                render_saved_chat()
+                try:
+                    page.update()
+                    await force_scroll_bottom(False)
+                except Exception:
+                    break
 
     def stop_active_stream(e=None):
         ev = stream_control.get("cancel_event")
@@ -2548,7 +2618,7 @@ def main(page: ft.Page):
         timeout: int,
         on_chunk,
         cancel_event: threading.Event,
-    ) -> tuple[bool, str]:
+    ) -> tuple[bool, str, str | None]:
         def _open_stream(sess: requests.Session):
             return sess.post(
                 url,
@@ -2566,12 +2636,13 @@ def main(page: ft.Page):
 
         with res:
             if res.status_code in (429, 503):
-                return False, f"{res.status_code}"
+                return False, f"{res.status_code}", None
             if not res.ok:
-                return False, f"{res.status_code}: {res.text[:180]}"
+                return False, f"{res.status_code}: {res.text[:180]}", None
 
             res.encoding = "utf-8"
             accumulated = ""
+            last_finish_reason: str | None = None
             for raw_line in res.iter_lines(decode_unicode=True):
                 if cancel_event.is_set():
                     break
@@ -2588,7 +2659,10 @@ def main(page: ft.Page):
                     candidates = chunk_obj.get("candidates") or []
                     if not candidates:
                         continue
-                    parts = candidates[0].get("content", {}).get("parts", [])
+                    cand0 = candidates[0]
+                    if cand0.get("finishReason"):
+                        last_finish_reason = str(cand0.get("finishReason"))
+                    parts = cand0.get("content", {}).get("parts", [])
                     for p in parts:
                         piece = p.get("text")
                         if piece:
@@ -2599,8 +2673,8 @@ def main(page: ft.Page):
 
             final_txt = repair_mojibake(accumulated).strip()
             if not final_txt:
-                return False, "Empty SSE stream"
-            return True, final_txt
+                return False, "Empty SSE stream", last_finish_reason
+            return True, final_txt, last_finish_reason
 
     def retry_last_turn(e=None):
         if not last_request_cache:
@@ -2770,7 +2844,7 @@ def main(page: ft.Page):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
             api_start = time.perf_counter()
             try:
-                ok, result_or_err = await asyncio.to_thread(
+                ok, result_or_err, finish_reason = await asyncio.to_thread(
                     _stream_sse_request,
                     url,
                     request_headers,
@@ -2781,7 +2855,7 @@ def main(page: ft.Page):
                 )
                 api_elapsed = time.perf_counter() - api_start
                 print(
-                    f"[Dixit] stream model={model} lens={lens_key} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s ok={ok}"
+                    f"[Dixit] stream model={model} lens={lens_key} finish={finish_reason} prep={prep_elapsed:.2f}s api={api_elapsed:.2f}s ok={ok}"
                 )
                 if not ok:
                     if cancel_ev.is_set():
@@ -2791,6 +2865,34 @@ def main(page: ft.Page):
                     continue
 
                 clean_reply = repair_mojibake(result_or_err)
+                if not cancel_ev.is_set() and _looks_incomplete_reply(clean_reply, finish_reason):
+                    cont_payload = {
+                        **payload,
+                        "contents": [
+                            *budgeted_contents,
+                            {"role": "model", "parts": [{"text": clean_reply}]},
+                            {
+                                "role": "user",
+                                "parts": [
+                                    {
+                                        "text": "Continue directly from where you stopped without repeating what was already written, and finish every sentence cleanly."
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                    cont_ok, cont_txt, _ = await asyncio.to_thread(
+                        _stream_sse_request,
+                        url,
+                        request_headers,
+                        cont_payload,
+                        req_timeout,
+                        lambda so_far: push_chunk_to_ui(f"{clean_reply}\n\n{so_far}"),
+                        cancel_ev,
+                    )
+                    if cont_ok and cont_txt:
+                        clean_reply = repair_mojibake(f"{clean_reply}\n\n{cont_txt}").strip()
+
                 reply_ts = current_timestamp()
                 reply_date = current_date_iso()
                 chat_history.append(
@@ -2962,20 +3064,26 @@ def main(page: ft.Page):
 
     refresh_lens_row()
     sync_draft_queue_bar()
+    starter_items = [*get_contextual_starters(), ("Random Ping", None)]
     vibe_row.controls = [
         ft.Container(
             padding=ft.Padding(left=11, right=11, top=6, bottom=6),
             border_radius=16,
             bgcolor=ft.Colors.SURFACE_CONTAINER,
             border=ft.Border.all(1, ft.Colors.with_opacity(0.09, ft.Colors.OUTLINE)),
-            on_click=lambda e, prompt=v_prompt: dispatch_send(prompt),
+            on_click=(
+                trigger_manual_random_ping
+                if v_prompt is None
+                else (lambda e, prompt=v_prompt: dispatch_send(prompt))
+            ),
             content=ft.Text(
-                v_label,
+                f"🎲 {v_label}" if v_prompt is None else v_label,
                 size=11.5,
-                color=ft.Colors.ON_SURFACE,
+                color=ft.Colors.PRIMARY if v_prompt is None else ft.Colors.ON_SURFACE,
+                weight=ft.FontWeight.W_600 if v_prompt is None else ft.FontWeight.NORMAL,
             ),
         )
-        for v_label, v_prompt in get_contextual_starters()
+        for v_label, v_prompt in starter_items
     ]
     cid_drawer_btn.on_click = toggle_cid_mode
 
@@ -3025,6 +3133,7 @@ def main(page: ft.Page):
     mic_inline_btn.on_click = toggle_voice_recording
     send_btn.on_click = send_message
 
+    maybe_inject_random_checkin(force=False)
     render_saved_chat()
     sync_composer_controls()
 
@@ -3067,6 +3176,7 @@ def main(page: ft.Page):
             controls=[chat_stage, input_bar],
         )
     )
+    page.run_task(active_session_checkin_loop)
     page.run_task(force_scroll_bottom, True)
 
 

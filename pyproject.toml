@@ -1,23 +1,24 @@
 [project]
 name = "dixit"
-version = "14"
-description = "Chat with Dixit - a grown-up best friend with CID flair and random ideas"
-readme = "README.md"
-requires-python = ">=3.9"
+version = "15.0.0"
+description = "Dixit (Dikshu) — Modular conversational companion app built with Python, Flet, and Gemini SSE."
+requires-python = ">=3.11"
 dependencies = [
-  "flet",
-  "requests",
+    "flet",
+    "requests",
 ]
 
 [tool.flet]
-org = "com.aditya"
+org = "com.adityarana1712"
 product = "Dixit"
-company = "Aditya"
-copyright = "Copyright (C) 2026"
-assets_dir = "assets"
+company = "Aditya Rana"
+copyright = "Copyright (c) 2026 Aditya Rana"
+
+[tool.flet.android]
+version_code = 15
+version_name = "15.0.0"
 
 [tool.flet.app]
 path = "src"
-
-[tool.flet.android]
-icon = "src/assets/icon.png"
+assets_dir = "src/assets"
+icon = "assets/icon.png"

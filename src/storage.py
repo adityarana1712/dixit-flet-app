@@ -318,7 +318,7 @@ def save_draft_queue(drafts: list[dict]) -> None:
 # === STORAGE SECTION 4: BACKUP, TRANSCRIPT EXPORT, STATS & VOICE FILES ===
 def export_backup_json(memories: list[str], history: list) -> str:
     payload = {
-        "version": 13,
+        "version": 15,
         "exported_at": datetime.now().isoformat(),
         "memories": [repair_mojibake(m) for m in memories],
         "history": sanitize_history_entries(history),
@@ -395,3 +395,20 @@ def cleanup_voice_recordings() -> None:
                     pass
     except Exception:
         pass
+
+
+# === STORAGE SECTION 5: RANDOM CHECK-IN COOLDOWN STATE ===
+def load_last_checkin_ts() -> float:
+    path = _storage_file("dixit_checkin.json")
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return float(data.get("last_ts", 0.0))
+    except Exception:
+        pass
+    return 0.0
+
+
+def save_last_checkin_ts(ts_epoch: float) -> None:
+    _atomic_write_json(_storage_file("dixit_checkin.json"), {"last_ts": float(ts_epoch)})
