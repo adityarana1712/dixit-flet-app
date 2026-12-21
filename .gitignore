@@ -10,13 +10,27 @@ build/
 .flutter-plugins
 .flutter-plugins-dependencies
 
-# Local chat history, memory, keys & voice recordings
+# Local chat history, memory, archives, keys & voice recordings
 src/dixit_chat_history.json
 dixit_chat_history.json
 src/dixit_memory.json
 dixit_memory.json
+src/dixit_archived_memory.json
+dixit_archived_memory.json
+src/dixit_starred.json
+dixit_starred.json
+src/dixit_draft_queue.json
+dixit_draft_queue.json
+src/dixit_checkin.json
+dixit_checkin.json
+src/dixit_snooze.json
+dixit_snooze.json
+src/dixit_settings.json
+dixit_settings.json
 src/dixit_api_key.json
 dixit_api_key.json
+src/dixit_transcript_*.md
+dixit_transcript_*.md
 src/dixit_voice_*.wav
 dixit_voice_*.wav
 

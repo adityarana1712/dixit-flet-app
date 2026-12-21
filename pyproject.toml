@@ -1,6 +1,6 @@
 [project]
 name = "dixit"
-version = "15.0.0"
+version = "18.0.0"
 description = "Dixit (Dikshu) — Modular conversational companion app built with Python, Flet, and Gemini SSE."
 requires-python = ">=3.11"
 dependencies = [
@@ -15,8 +15,8 @@ company = "Aditya Rana"
 copyright = "Copyright (c) 2026 Aditya Rana"
 
 [tool.flet.android]
-version_code = 15
-version_name = "15.0.0"
+version_code = 18
+version_name = "18.0.0"
 
 [tool.flet.app]
 path = "src"
