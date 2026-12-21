@@ -7,8 +7,9 @@ from datetime import datetime
 
 import requests
 
-from persona import MAX_MEMORIES, tokenize_relevance
+from persona import MAX_MEMORIES, infer_memory_tag, tokenize_relevance
 
+MAX_ARCHIVED_RECALL = 80
 _SESSION: requests.Session | None = None
 
 MEMORY_TRIGGER_PHRASES = (
@@ -127,6 +128,16 @@ def format_memory_snippet(text: str, limit: int = 140) -> str:
     return (trimmed or clean[:limit]).rstrip(".,;:") + "..."
 
 
+def format_tagged_memory(note: str, tag: str | None = None) -> str:
+    clean = format_memory_snippet(note, limit=130)
+    if not clean:
+        return ""
+    if clean.startswith("[") and "]" in clean[:12]:
+        return clean
+    resolved_tag = (tag or infer_memory_tag(clean)).strip().lower()
+    return f"[{resolved_tag}] {clean}"
+
+
 def detect_memory_suggestion(user_text: str) -> str | None:
     txt = (user_text or "").strip()
     if len(txt) < 10 or len(txt) > 220:
@@ -139,7 +150,7 @@ def detect_memory_suggestion(user_text: str) -> str | None:
 
 def find_conflicting_memory(candidate: str, memories: list[str]) -> tuple[int, str] | None:
     """Returns (index, existing_memory) if a near-duplicate or overlapping topic already exists."""
-    cand_clean = format_memory_snippet(candidate, limit=140).lower()
+    cand_clean = format_tagged_memory(candidate).lower()
     if not cand_clean:
         return None
     cand_tokens = tokenize_relevance(cand_clean)
@@ -308,6 +319,8 @@ def save_draft_queue(drafts: list[dict]) -> None:
             "text": repair_mojibake(str(d.get("text", ""))).strip(),
             "lens_key": str(d.get("lens_key", "Normal")),
             "queued_at": str(d.get("queued_at", datetime.now().strftime("%I:%M %p"))),
+            "attempts": int(d.get("attempts", 0) or 0),
+            "last_attempt_ts": float(d.get("last_attempt_ts", 0.0) or 0.0),
         }
         for d in (drafts or [])
         if isinstance(d, dict) and str(d.get("text", "")).strip()
@@ -315,10 +328,36 @@ def save_draft_queue(drafts: list[dict]) -> None:
     _atomic_write_json(_storage_file("dixit_draft_queue.json"), clean)
 
 
+def peek_next_ready_draft(
+    drafts: list[dict],
+    min_retry_gap_seconds: float = 15.0,
+    now_epoch: float | None = None,
+) -> tuple[int, dict | None]:
+    now = time.time() if now_epoch is None else float(now_epoch)
+    for idx, item in enumerate(drafts or []):
+        if not isinstance(item, dict) or not str(item.get("text", "")).strip():
+            continue
+        last_attempt = float(item.get("last_attempt_ts", 0.0) or 0.0)
+        if (now - last_attempt) >= max(0.0, float(min_retry_gap_seconds)):
+            return idx, item
+    return -1, None
+
+
+def mark_draft_attempt(drafts: list[dict], idx: int, now_epoch: float | None = None) -> list[dict]:
+    now = time.time() if now_epoch is None else float(now_epoch)
+    if 0 <= idx < len(drafts):
+        updated = dict(drafts[idx])
+        updated["attempts"] = int(updated.get("attempts", 0) or 0) + 1
+        updated["last_attempt_ts"] = now
+        drafts[idx] = updated
+        save_draft_queue(drafts)
+    return drafts
+
+
 # === STORAGE SECTION 4: BACKUP, TRANSCRIPT EXPORT, STATS & VOICE FILES ===
 def export_backup_json(memories: list[str], history: list) -> str:
     payload = {
-        "version": 15,
+        "version": 18,
         "exported_at": datetime.now().isoformat(),
         "memories": [repair_mojibake(m) for m in memories],
         "history": sanitize_history_entries(history),
@@ -397,7 +436,7 @@ def cleanup_voice_recordings() -> None:
         pass
 
 
-# === STORAGE SECTION 5: RANDOM CHECK-IN COOLDOWN STATE ===
+# === STORAGE SECTION 5: RANDOM CHECK-IN COOLDOWN, SNOOZE & FOCUS MODE STATE ===
 def load_last_checkin_ts() -> float:
     path = _storage_file("dixit_checkin.json")
     try:
@@ -412,3 +451,95 @@ def load_last_checkin_ts() -> float:
 
 def save_last_checkin_ts(ts_epoch: float) -> None:
     _atomic_write_json(_storage_file("dixit_checkin.json"), {"last_ts": float(ts_epoch)})
+
+
+def snooze_checkins_for(hours: float) -> float:
+    until_ts = time.time() + max(0.0, float(hours)) * 3600.0
+    _atomic_write_json(_storage_file("dixit_snooze.json"), {"snooze_until": until_ts})
+    return until_ts
+
+
+def is_checkins_snoozed(now_epoch: float | None = None) -> bool:
+    now = time.time() if now_epoch is None else float(now_epoch)
+    path = _storage_file("dixit_snooze.json")
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return now < float(data.get("snooze_until", 0.0))
+    except Exception:
+        pass
+    return False
+
+
+def load_quiet_mode() -> bool:
+    path = _storage_file("dixit_settings.json")
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return bool(data.get("quiet_mode", False))
+    except Exception:
+        pass
+    return False
+
+
+def save_quiet_mode(enabled: bool) -> None:
+    _atomic_write_json(_storage_file("dixit_settings.json"), {"quiet_mode": bool(enabled)})
+
+
+# === STORAGE SECTION 6: DELETED-MESSAGE RECALL ARCHIVE ===
+def load_archived_messages() -> list[dict]:
+    path = _storage_file("dixit_archived_memory.json")
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list):
+                return [d for d in data if isinstance(d, dict) and str(d.get("text", "")).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def save_archived_messages(entries: list[dict]) -> None:
+    clean = [
+        {
+            "role": str(d.get("role", "user")),
+            "text": format_memory_snippet(str(d.get("text", "")), limit=240),
+            "timestamp": str(d.get("timestamp", "")),
+            "date": str(d.get("date", "")),
+            "archived_at": str(d.get("archived_at", datetime.now().isoformat())),
+        }
+        for d in (entries or [])
+        if isinstance(d, dict) and str(d.get("text", "")).strip()
+    ][-MAX_ARCHIVED_RECALL:]
+    _atomic_write_json(_storage_file("dixit_archived_memory.json"), clean)
+
+
+def archive_deleted_messages(removed_entries: list[dict]) -> list[dict]:
+    """Appends removed chat entries to the recall archive and returns the updated list."""
+    existing = load_archived_messages()
+    now_iso = datetime.now().isoformat()
+    for msg in removed_entries or []:
+        if not isinstance(msg, dict):
+            continue
+        body = " ".join(
+            repair_mojibake(str(p.get("text", "")))
+            for p in msg.get("parts", [])
+            if isinstance(p, dict) and "text" in p
+        ).strip()
+        if not body or body.startswith("Arey yaar, network hang ho gaya"):
+            continue
+        existing.append(
+            {
+                "role": str(msg.get("role", "user")),
+                "text": format_memory_snippet(body, limit=240),
+                "timestamp": str(msg.get("timestamp", "")),
+                "date": str(msg.get("date", "")),
+                "archived_at": now_iso,
+            }
+        )
+    trimmed = existing[-MAX_ARCHIVED_RECALL:]
+    save_archived_messages(trimmed)
+    return trimmed

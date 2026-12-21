@@ -5,6 +5,7 @@ from datetime import date, datetime
 
 BIRTH_DATE = date(1999, 2, 25)
 MAX_MEMORIES = 20
+MEMORY_TAGS = ("exam", "prep", "routine", "general")
 
 STARTER_GREETING = (
     "Aur Ashu! Kya scene hai bhai? Koi photo judge karwani hai, "
@@ -98,6 +99,31 @@ def format_chat_day_label(date_iso: str) -> str:
     if 1 < delta < 7:
         return parsed.strftime("%A")
     return parsed.strftime("%d %b %Y")
+
+
+def is_within_quiet_hours(
+    now: datetime | None = None,
+    start_hour: int = 23,
+    end_hour: int = 7,
+) -> bool:
+    current = now or datetime.now()
+    hour = current.hour
+    if start_hour == end_hour:
+        return False
+    if start_hour < end_hour:
+        return start_hour <= hour < end_hour
+    return hour >= start_hour or hour < end_hour
+
+
+def infer_memory_tag(note: str) -> str:
+    lowered = (note or "").lower()
+    if any(k in lowered for k in ("exam", "chsl", "cgl", "joa", "high court", "clerk", "proof reader", "dv")):
+        return "exam"
+    if any(k in lowered for k in ("plan", "revision", "checklist", "target", "study", "typing")):
+        return "prep"
+    if any(k in lowered for k in ("chai", "sleep", "workout", "diet", "morning", "night", "walk")):
+        return "routine"
+    return "general"
 
 
 def get_ambient_status(now: datetime | None = None) -> str:
@@ -244,6 +270,7 @@ def get_dynamic_system_prompt(
     memories: list[str] | None = None,
     cid_mode: bool = False,
     query_hint: str = "",
+    archived_memories: list[str] | None = None,
 ) -> str:
     today = date.today()
     age = calculate_dixit_age(today)
@@ -270,5 +297,13 @@ def get_dynamic_system_prompt(
     if ranked_mems:
         mem_lines = "\n".join(f"- {m}" for m in ranked_mems)
         base_prompt += f"\n\nThings you remember about Ashu / past context:\n{mem_lines}"
+
+    ranked_archive = rank_relevant_memories(query_hint, archived_memories or [], top_n=6)
+    if ranked_archive:
+        arch_lines = "\n".join(f"- {m}" for m in ranked_archive)
+        base_prompt += (
+            "\n\nMessages Ashu deleted from the visible chat screen, but you still privately remember:\n"
+            f"{arch_lines}"
+        )
 
     return base_prompt

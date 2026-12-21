@@ -33,35 +33,45 @@ from persona import (
     get_contextual_starters,
     get_dynamic_system_prompt,
     get_lens_generation_config,
+    is_within_quiet_hours,
 )
 from storage import (
+    archive_deleted_messages,
     cleanup_voice_recordings,
     compute_session_stats,
     detect_memory_suggestion,
     export_backup_json,
     find_conflicting_memory,
-    format_memory_snippet,
+    format_tagged_memory,
     format_transcript_markdown,
     get_session,
     import_backup_json,
+    is_checkins_snoozed,
     load_api_key,
+    load_archived_messages,
     load_draft_queue,
     load_history,
     load_last_checkin_ts,
     load_memories,
+    load_quiet_mode,
     load_saved_device_key,
     load_starred_indices,
+    mark_draft_attempt,
     new_voice_note_path,
+    peek_next_ready_draft,
     repair_mojibake,
     reset_session,
     sanitize_history_entries,
+    save_archived_messages,
     save_device_key,
     save_draft_queue,
     save_history,
     save_last_checkin_ts,
     save_memories,
+    save_quiet_mode,
     save_starred_indices,
     save_transcript_markdown_file,
+    snooze_checkins_for,
 )
 
 MAX_ATTACHMENTS = 15
@@ -90,6 +100,17 @@ def _looks_incomplete_reply(text: str, finish_reason: str | None = None) -> bool
     if stripped.endswith(terminal_chars):
         return False
     return len(stripped) > 40
+
+
+def _remap_stars_after_removal(stars: set[int], removed: set[int]) -> set[int]:
+    remapped: set[int] = set()
+    removed_sorted = sorted(removed)
+    for idx in stars:
+        if idx in removed:
+            continue
+        shift = sum(1 for r in removed_sorted if r < idx)
+        remapped.add(idx - shift)
+    return remapped
 
 
 class StreamTelemetryHUD:
@@ -218,9 +239,17 @@ def main(page: ft.Page):
 
     chat_history = sanitize_history_entries(load_history())
     memories = [repair_mojibake(m) for m in load_memories()]
+    archived_entries = load_archived_messages()
+    archived_recall = [
+        f"({entry.get('role', 'user')}) {entry.get('text', '')}"
+        for entry in archived_entries
+        if entry.get("text")
+    ]
     starred_indices = set(load_starred_indices())
     draft_queue = load_draft_queue()
+    quiet_mode_state = {"enabled": load_quiet_mode()}
 
+    selection_state = {"active": False, "indices": set()}
     cid_mode_state = {"active": False}
     active_lens_state = {"key": "Normal"}
     recording_state = {"active": False, "path": None, "seconds": 0, "stop_event": None}
@@ -349,9 +378,15 @@ def main(page: ft.Page):
         cid_badge.visible = is_cid
         if custom_subtitle:
             status_text.value = custom_subtitle
+        elif selection_state["active"]:
+            status_text.value = f"Selected {len(selection_state['indices'])} • Recall kept"
         elif recording_state["active"]:
             secs = recording_state["seconds"]
             status_text.value = f"Recording {secs // 60:02d}:{secs % 60:02d}..."
+        elif quiet_mode_state["enabled"]:
+            status_text.value = "Focus / Quiet Mode • Random pings paused"
+        elif is_checkins_snoozed():
+            status_text.value = "Check-ins snoozed • Quiet guard active"
         elif is_cid:
             status_text.value = "CID Detective Mode • Barikiyaan scan"
         else:
@@ -359,10 +394,117 @@ def main(page: ft.Page):
 
         if recording_state["active"]:
             presence_dot.bgcolor = ft.Colors.RED_400
+        elif quiet_mode_state["enabled"] or is_checkins_snoozed():
+            presence_dot.bgcolor = ft.Colors.BLUE_GREY_400
         elif is_cid:
             presence_dot.bgcolor = ft.Colors.AMBER
         else:
             presence_dot.bgcolor = ft.Colors.GREEN_400
+
+    def sync_selection_actions():
+        has_sel = bool(selection_state["indices"])
+        delete_selected_btn.visible = selection_state["active"] and has_sel
+        select_mode_btn.icon_color = (
+            ft.Colors.PRIMARY if selection_state["active"] else ft.Colors.ON_SURFACE_VARIANT
+        )
+
+    def toggle_selection_mode(e=None):
+        selection_state["active"] = not selection_state["active"]
+        if not selection_state["active"]:
+            selection_state["indices"].clear()
+        sync_selection_actions()
+        sync_header_state()
+        render_saved_chat()
+        page.update()
+
+    def toggle_message_selection(msg_idx: int, checked: bool):
+        if checked:
+            selection_state["indices"].add(msg_idx)
+        else:
+            selection_state["indices"].discard(msg_idx)
+        sync_selection_actions()
+        sync_header_state()
+        page.update()
+
+    def delete_selected_messages(e=None):
+        selected = {i for i in selection_state["indices"] if 0 <= i < len(chat_history)}
+        if not selected:
+            return
+
+        removed_msgs = [chat_history[i] for i in sorted(selected)]
+        updated_archive = archive_deleted_messages(removed_msgs)
+        archived_recall.clear()
+        archived_recall.extend(
+            f"({entry.get('role', 'user')}) {entry.get('text', '')}"
+            for entry in updated_archive
+            if entry.get("text")
+        )
+
+        chat_history[:] = [msg for i, msg in enumerate(chat_history) if i not in selected]
+        starred_indices.clear()
+        starred_indices.update(_remap_stars_after_removal(starred_indices, selected))
+
+        save_history(sanitize_history_entries(chat_history))
+        save_starred_indices(sorted(starred_indices))
+
+        selection_state["indices"].clear()
+        selection_state["active"] = False
+        sync_selection_actions()
+        sync_header_state()
+        render_saved_chat()
+        show_snack(f"Deleted {len(selected)} message(s) — Dikshu still remembers 🧠", duration=2000)
+        page.update()
+
+    def clear_recall_archive(e=None):
+        archived_recall.clear()
+        save_archived_messages([])
+        show_snack("Deleted-chat recall archive cleared.", duration=1500)
+        page.update()
+
+    select_mode_btn = ft.IconButton(
+        icon=ft.Icons.CHECK_BOX_OUTLINED,
+        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        tooltip="Select messages to delete (keeps Dikshu recall)",
+        on_click=toggle_selection_mode,
+    )
+    delete_selected_btn = ft.IconButton(
+        visible=False,
+        icon=ft.Icons.DELETE_FOREVER_ROUNDED,
+        icon_color=ft.Colors.ERROR,
+        tooltip="Delete selected (Dikshu remembers)",
+        on_click=delete_selected_messages,
+    )
+
+    def toggle_quiet_mode(e=None):
+        quiet_mode_state["enabled"] = not quiet_mode_state["enabled"]
+        save_quiet_mode(quiet_mode_state["enabled"])
+        quiet_mode_btn.icon = (
+            ft.Icons.NOTIFICATIONS_OFF_ROUNDED
+            if quiet_mode_state["enabled"]
+            else ft.Icons.NOTIFICATIONS_ACTIVE_ROUNDED
+        )
+        quiet_mode_btn.icon_color = (
+            ft.Colors.AMBER if quiet_mode_state["enabled"] else ft.Colors.ON_SURFACE_VARIANT
+        )
+        sync_header_state()
+        show_snack(
+            "Focus Mode ON — random pings paused."
+            if quiet_mode_state["enabled"]
+            else "Focus Mode OFF — random pings active.",
+            duration=1600,
+        )
+        page.update()
+
+    quiet_mode_btn = ft.IconButton(
+        icon=(
+            ft.Icons.NOTIFICATIONS_OFF_ROUNDED
+            if quiet_mode_state["enabled"]
+            else ft.Icons.NOTIFICATIONS_ACTIVE_ROUNDED
+        ),
+        icon_color=ft.Colors.AMBER if quiet_mode_state["enabled"] else ft.Colors.ON_SURFACE_VARIANT,
+        tooltip="Toggle Focus / Quiet Mode (Pause Random Pings)",
+        on_click=toggle_quiet_mode,
+    )
 
     # --- Lightbox for Images ---
     lightbox_image = ft.Image(
@@ -396,16 +538,16 @@ def main(page: ft.Page):
         lightbox_dialog.open = True
         page.update()
 
-    # --- Memory Vault + Conflict/Dedup + Search + Edit + Backup/Restore ---
+    # --- Memory Vault + Tags + Conflict/Dedup + Search + Edit + Backup/Restore ---
     memory_search_input = ft.TextField(
-        hint_text="Search memories...",
+        hint_text="Search memories or [tag]...",
         prefix_icon=ft.Icons.SEARCH_ROUNDED,
         dense=True,
         on_change=lambda e: (refresh_memory_list(), page.update()),
     )
     new_memory_input = ft.TextField(
         label="Add a memory / inside joke",
-        hint_text="e.g., Ashu wears grey sneakers & loves cricket",
+        hint_text="e.g., CHSL exam on 28th",
     )
     memory_list_col = ft.Column(
         spacing=6,
@@ -492,7 +634,7 @@ def main(page: ft.Page):
 
     def save_edited_memory(e=None):
         idx = edit_memory_index["idx"]
-        updated = format_memory_snippet(repair_mojibake(edit_memory_field.value or ""), limit=140)
+        updated = format_tagged_memory(repair_mojibake(edit_memory_field.value or ""))
         if 0 <= idx < len(memories) and updated:
             memories[idx] = updated
             save_memories(memories)
@@ -588,7 +730,7 @@ def main(page: ft.Page):
             )
 
     def add_memory_note(note: str, check_conflict: bool = True):
-        clean = format_memory_snippet(repair_mojibake(note), limit=140)
+        clean = format_tagged_memory(repair_mojibake(note))
         if not clean:
             return
         if clean in memories:
@@ -717,6 +859,7 @@ def main(page: ft.Page):
             ),
         ),
         actions=[
+            ft.TextButton("Forget Archive", on_click=clear_recall_archive),
             ft.TextButton("Backup / Restore", on_click=open_backup_dialog),
             ft.TextButton("Done", on_click=close_memory_dialog),
         ],
@@ -798,7 +941,7 @@ def main(page: ft.Page):
         transcript_dialog.open = True
         page.update()
 
-    # --- Draft Queue Bar (Offline / Failed Turn Queue) ---
+    # --- Draft Queue Bar (Offline / Failed Turn Queue + Backoff Drain) ---
     draft_queue_label = ft.Text("", size=11.5, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
 
     def sync_draft_queue_bar():
@@ -806,15 +949,23 @@ def main(page: ft.Page):
             draft_queue_bar.visible = False
             return
         top_draft = draft_queue[0]
+        attempts = int(top_draft.get("attempts", 0) or 0)
+        att_label = f" • try {attempts}" if attempts > 0 else ""
         draft_queue_label.value = (
-            f"Queued ({len(draft_queue)}): \"{top_draft.get('text', '')}\" [{top_draft.get('lens_key', 'Normal')}]"
+            f"Queued ({len(draft_queue)}): \"{top_draft.get('text', '')}\" [{top_draft.get('lens_key', 'Normal')}]{att_label}"
         )
         draft_queue_bar.visible = True
 
-    def flush_next_draft(e=None):
+    def flush_next_draft(e=None, respect_backoff: bool = False):
         if not draft_queue or stream_control["active"]:
             return
-        item = draft_queue.pop(0)
+        if respect_backoff:
+            idx, item = peek_next_ready_draft(draft_queue, min_retry_gap_seconds=15.0)
+            if idx < 0 or not item:
+                return
+            draft_queue.pop(idx)
+        else:
+            item = draft_queue.pop(0)
         save_draft_queue(draft_queue)
         sync_draft_queue_bar()
         lens_key = item.get("lens_key", "Normal")
@@ -843,7 +994,7 @@ def main(page: ft.Page):
             controls=[
                 ft.Icon(ft.Icons.SCHEDULE_SEND_ROUNDED, size=16, color=ft.Colors.AMBER),
                 draft_queue_label,
-                ft.TextButton("Send Next", on_click=flush_next_draft),
+                ft.TextButton("Send Next", on_click=lambda e: flush_next_draft(e, respect_backoff=False)),
                 ft.IconButton(
                     icon=ft.Icons.DELETE_SWEEP_ROUNDED,
                     icon_size=16,
@@ -864,6 +1015,8 @@ def main(page: ft.Page):
                 "text": clean,
                 "lens_key": lens_key,
                 "queued_at": current_timestamp(),
+                "attempts": 1,
+                "last_attempt_ts": time.time(),
             }
         )
         save_draft_queue(draft_queue)
@@ -1317,6 +1470,7 @@ def main(page: ft.Page):
         is_cid_case: bool = False,
         is_search_match: bool = False,
         row_key: str | None = None,
+        msg_index: int | None = None,
     ) -> ft.Row:
         if is_search_match:
             border_width = 1.5
@@ -1337,20 +1491,36 @@ def main(page: ft.Page):
                 else ft.Colors.SECONDARY_CONTAINER
             )
         )
+        bubble_box = ft.Container(
+            content=content_control,
+            bgcolor=None if (is_user and user_gradient) else bubble_bg,
+            gradient=user_gradient if is_user else None,
+            border=ft.Border.all(border_width, border_color),
+            padding=ft.Padding(left=13, right=13, top=10, bottom=7),
+            border_radius=make_bubble_radius(is_user),
+            width=MAX_BUBBLE_WIDTH,
+        )
+        row_controls: list[ft.Control] = []
+        if selection_state["active"] and msg_index is not None and not is_user:
+            row_controls.append(
+                ft.Checkbox(
+                    value=(msg_index in selection_state["indices"]),
+                    on_change=lambda e, idx=msg_index: toggle_message_selection(idx, bool(e.control.value)),
+                )
+            )
+        row_controls.append(bubble_box)
+        if selection_state["active"] and msg_index is not None and is_user:
+            row_controls.append(
+                ft.Checkbox(
+                    value=(msg_index in selection_state["indices"]),
+                    on_change=lambda e, idx=msg_index: toggle_message_selection(idx, bool(e.control.value)),
+                )
+            )
         return ft.Row(
             key=row_key,
             alignment=ft.MainAxisAlignment.END if is_user else ft.MainAxisAlignment.START,
-            controls=[
-                ft.Container(
-                    content=content_control,
-                    bgcolor=None if (is_user and user_gradient) else bubble_bg,
-                    gradient=user_gradient if is_user else None,
-                    border=ft.Border.all(border_width, border_color),
-                    padding=ft.Padding(left=13, right=13, top=10, bottom=7),
-                    border_radius=make_bubble_radius(is_user),
-                    width=MAX_BUBBLE_WIDTH,
-                )
-            ],
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=row_controls,
         )
 
     def build_doc_card(doc_name: str, doc_path: str | None, fg_color) -> ft.Container:
@@ -1677,11 +1847,15 @@ def main(page: ft.Page):
                 is_cid_case=is_cid_case,
                 is_search_match=is_search_match,
                 row_key=row_key,
+                msg_index=msg_index,
             )
         )
         return txt_control
 
     def maybe_inject_random_checkin(force: bool = False):
+        if not force:
+            if quiet_mode_state["enabled"] or is_checkins_snoozed() or is_within_quiet_hours():
+                return
         now_epoch = time.time()
         last_ts = load_last_checkin_ts()
         if not force:
@@ -1710,12 +1884,26 @@ def main(page: ft.Page):
         page.update()
         page.run_task(force_scroll_bottom, True)
 
+    def snooze_two_hours(e=None):
+        snooze_checkins_for(2.0)
+        sync_header_state()
+        show_snack("Random check-ins snoozed for 2h 💤", duration=1600)
+        page.update()
+
     async def active_session_checkin_loop():
-        """Sends a random check-in while the app stays open on screen, respecting cooldowns."""
+        """Sends a random check-in while the app stays open on screen, and drains eligible drafts."""
         while True:
             sleep_seconds = random.randint(ACTIVE_CHECKIN_MIN_SECONDS, ACTIVE_CHECKIN_MAX_SECONDS)
             await asyncio.sleep(sleep_seconds)
             if stream_control["active"] or recording_state["active"]:
+                continue
+            if draft_queue and load_api_key():
+                ready_idx, _ = peek_next_ready_draft(draft_queue, min_retry_gap_seconds=15.0)
+                if ready_idx >= 0:
+                    mark_draft_attempt(draft_queue, ready_idx)
+                    flush_next_draft(respect_backoff=True)
+                    continue
+            if quiet_mode_state["enabled"] or is_checkins_snoozed() or is_within_quiet_hours():
                 continue
             if chat_search_state["query"] or chat_search_state["starred_only"]:
                 continue
@@ -1987,11 +2175,22 @@ def main(page: ft.Page):
             page.run_task(force_scroll_bottom, True)
 
     def clear_chat(e):
+        archive_deleted_messages(chat_history)
+        updated_archive = load_archived_messages()
+        archived_recall.clear()
+        archived_recall.extend(
+            f"({entry.get('role', 'user')}) {entry.get('text', '')}"
+            for entry in updated_archive
+            if entry.get("text")
+        )
         stop_any_active_audio(reset_position=True)
         chat_history.clear()
         save_history(chat_history)
         starred_indices.clear()
         save_starred_indices([])
+        selection_state["indices"].clear()
+        selection_state["active"] = False
+        sync_selection_actions()
         cleanup_voice_recordings()
         clear_attachment()
         suggested_memory_state["note"] = None
@@ -2102,6 +2301,9 @@ def main(page: ft.Page):
         ),
         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
         actions=[
+            delete_selected_btn,
+            select_mode_btn,
+            quiet_mode_btn,
             ft.IconButton(
                 icon=ft.Icons.SEARCH_ROUNDED,
                 tooltip="Search Chat",
@@ -2805,6 +3007,7 @@ def main(page: ft.Page):
                             memories,
                             cid_mode=use_cid,
                             query_hint=user_text,
+                            archived_memories=archived_recall,
                         )
                     }
                 ]
@@ -3064,7 +3267,13 @@ def main(page: ft.Page):
 
     refresh_lens_row()
     sync_draft_queue_bar()
-    starter_items = [*get_contextual_starters(), ("Random Ping", None)]
+    sync_selection_actions()
+    sync_header_state()
+    starter_items = [
+        *get_contextual_starters(),
+        ("Random Ping", trigger_manual_random_ping),
+        ("Snooze 2h", snooze_two_hours),
+    ]
     vibe_row.controls = [
         ft.Container(
             padding=ft.Padding(left=11, right=11, top=6, bottom=6),
@@ -3072,15 +3281,15 @@ def main(page: ft.Page):
             bgcolor=ft.Colors.SURFACE_CONTAINER,
             border=ft.Border.all(1, ft.Colors.with_opacity(0.09, ft.Colors.OUTLINE)),
             on_click=(
-                trigger_manual_random_ping
-                if v_prompt is None
+                v_prompt
+                if callable(v_prompt)
                 else (lambda e, prompt=v_prompt: dispatch_send(prompt))
             ),
             content=ft.Text(
-                f"🎲 {v_label}" if v_prompt is None else v_label,
+                f"🎲 {v_label}" if v_label == "Random Ping" else (f"💤 {v_label}" if v_label == "Snooze 2h" else v_label),
                 size=11.5,
-                color=ft.Colors.PRIMARY if v_prompt is None else ft.Colors.ON_SURFACE,
-                weight=ft.FontWeight.W_600 if v_prompt is None else ft.FontWeight.NORMAL,
+                color=ft.Colors.PRIMARY if callable(v_prompt) else ft.Colors.ON_SURFACE,
+                weight=ft.FontWeight.W_600 if callable(v_prompt) else ft.FontWeight.NORMAL,
             ),
         )
         for v_label, v_prompt in starter_items
