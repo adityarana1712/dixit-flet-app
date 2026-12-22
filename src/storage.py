@@ -357,7 +357,7 @@ def mark_draft_attempt(drafts: list[dict], idx: int, now_epoch: float | None = N
 # === STORAGE SECTION 4: BACKUP, TRANSCRIPT EXPORT, STATS & VOICE FILES ===
 def export_backup_json(memories: list[str], history: list) -> str:
     payload = {
-        "version": 18,
+        "version": 19,
         "exported_at": datetime.now().isoformat(),
         "memories": [repair_mojibake(m) for m in memories],
         "history": sanitize_history_entries(history),
