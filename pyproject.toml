@@ -1,6 +1,9 @@
+### 2. `pyproject.toml`
+
+```toml
 [project]
 name = "dixit"
-version = "18.0.0"
+version = "19.0.0"
 description = "Dixit (Dikshu) — Modular conversational companion app built with Python, Flet, and Gemini SSE."
 requires-python = ">=3.11"
 dependencies = [
@@ -15,8 +18,8 @@ company = "Aditya Rana"
 copyright = "Copyright (c) 2026 Aditya Rana"
 
 [tool.flet.android]
-version_code = 18
-version_name = "18.0.0"
+version_code = 19
+version_name = "19.0.0"
 
 [tool.flet.app]
 path = "src"

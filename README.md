@@ -1,30 +1,28 @@
-# Dixit (Dikshu) — Flet AI Companion App
+# Dixit (Dikshu) — v19
 
-Dixit (nickname **Dikshu**) is a Python Flet app featuring a real-time aging AI best friend / cousin (born February 25, 1999) with natural Hinglish humor, CID detective flair, live SSE streaming replies with stop control and a live telemetry HUD, multi-lens reply modes, multi-attachment photo/document/audio judging, in-app voice note playback with single-player guard and stop control, WhatsApp-style timestamps and day dividers, a Memory Vault with search, inline editing, auto-suggest, and JSON backup/restore, in-chat search with match jumping and Markdown transcript export, and anchored scrolling.
+Modular conversational companion app built with **Python**, **Flet**, and **Gemini SSE** (`adityarana1712/dixit-flet-app`), structured across `src/main.py`, `src/persona.py`, `src/media.py`, and `src/storage.py`.
 
-## Features
-- **Modular `src/` Architecture:** Organized into `main.py` (UI, SSE streaming, telemetry HUD, audio/clipboard controls & async flow), `persona.py` (real-time age calculation, Hinglish rules, CID mode prompt, multi-lens reply prefixes, relevance-ranked memory retrieval, and time-aware ambient status & prompt starters), `media.py` (image resizing/encoding, PDF/DOCX/text extraction, audio encoding, and smart character/media-budgeted context selection), and `storage.py` (API key lookup, mojibake repair/sanitization, non-mutating chat history saving, Memory Vault persistence, JSON backup/restore, session stats, Markdown file export, and pooled HTTP session management).
-- **Multi-Lens Reply Modes (`Normal`, `CID Dossier`, `Roast`, `TL;DR`, `Action Plan`):** Switch lenses with one tap to shape how Dikshu responds on the current turn while keeping your displayed chat bubble clean.
-- **Live Stream Telemetry HUD:** Displays active model name, time-to-first-chunk (`TTFC`), approximate token count, and streaming speed (`chars/sec`) while a reply streams over SSE (`:streamGenerateContent?alt=sse`), paired with a **Stop (`⏹️`)** button to cancel generation anytime.
-- **Smart Context & Relevance-Ranked Memory:** Combines recent turns with keyword-relevant older turns inside a character/media budget (`build_smart_context`) and ranks saved memories against the active prompt (`rank_relevant_memories`).
-- **Time-Aware Prompt Starters & Session Snapshot:** Adapts quick starter chips to morning, midday, and evening/night windows (`get_contextual_starters`), and shows a session snapshot card (user messages, Dikshu replies, saved memories, and active lens) inside the export dialog.
-- **Multi-Attachment Photo, Document & Audio Analysis (Up to 15 Items):** Pick up to **15 items** per message—photos, documents (`PDF`, `TXT`, `MD`, `CSV`, `JSON`, `PY`, `LOG`, `YAML`, `YML`, `XML`, `DOCX`), or voice notes—preview or remove individual items before sending, and tap any chat image to open a full-screen **Photo Lightbox**.
-- **Memory Vault, Search, Inline Edit, Auto-Suggest & JSON Backup/Restore:** Save and manage up to 20 remembered notes or inside jokes in `dixit_memory.json` (with automatic word-boundary trimming and error-message filtering), edit entries in-place, accept `"Remember this?"` suggestions on personal notes/plans, filter live with search, and export or import JSON backups.
-- **Voice Notes, Recording Timer, In-App Playback, Stop Control & Read Ticks:** Shows a live `MM:SS` recording timer, plays/pauses/stops sent voice notes in-app via `ft.Audio` with single-active-player control and status labels (`Playing...`, `Paused`), cleans up `dixit_voice_*.wav` files when clearing chat, supports `pyttsx3` read-aloud when installed, and displays WhatsApp-style timestamps (`HH:MM AM/PM`), `✓✓` ticks, grouped bubble corners, and centered day dividers.
-- **In-Chat Search With Match Jumping, Copy & Transcript Export:** Highlight matching messages in chat, jump between matches with `▲ / ▼`, copy any message with one tap, and copy or save a formatted `.md` transcript file (`dixit_transcript_*.md`).
-- **One-Tap Retry & Resilient Network Pipeline:** Failed reply bubbles include a **Retry (`🔄`)** button (`retry_last_turn`) that resends cleanly without duplicating your user bubble, backed by a pooled `requests.Session()` with stale-socket reset, `asyncio.to_thread` execution, `gemini-3.5-flash-lite` priority with fallback to `gemini-3.8-flash` and `gemini-3.6-flash`, mojibake repair/sanitization, and preserved chat history on errors.
-- **Flexible API Key Management:** Loads `GEMINI_API_KEY` from saved device storage (`dixit_api_key.json`), environment variables, project-root `.env`, or bundled `src/assets/config.json`, plus an in-app **Key (`🔑`)** dialog in the top bar.
+## Version Info
+* **App / Build Version:** `19.0.0` (Android `version_code = 19` in `pyproject.toml`)
+* **Backup Payload Version:** `19` (`export_backup_json()` in `src/storage.py`)
+* **App Icon:** Existing `src/assets/icon.png` kept as-is
 
-## Project Structure
+## Key Features
+* **SSE Streaming & Auto-Continuation:** Cancellable `streamGenerateContent?alt=sse` streaming with a live telemetry HUD (TTFC, approximate tokens, chars/sec) and `finishReason` continuation for incomplete replies.
+* **Reply Lenses & Follow-Ups:** Five lenses (`Normal`, `CID Dossier`, `Roast`, `TL;DR`, `Action Plan`) with per-lens temperature/token tuning and context-aware follow-up chips.
+* **Check-Ins, Quiet Hours & Snooze:** Active-session random check-ins with cooldown tracking (`dixit_checkin.json`), quiet-hours guard, 2-hour snooze (`dixit_snooze.json`), Focus/Quiet Mode (`dixit_settings.json`), and manual `Random Ping`.
+* **Memory Vault & Recall Archive Inspector:** Topic-tagged memories (`[exam]`, `[prep]`, `[routine]`, `[general]`) with conflict/dedup checks, atomic JSON writes (`os.replace`), selective message deletion with `dixit_archived_memory.json` recall, and an interactive **Recall Archive Inspector** to preview or forget individual archived entries.
+* **Media, Search & Queue:** Up to 15 validated attachments (photos with lightbox, docs, voice notes with single-player `ft.Audio`), in-chat search with `▲ / ▼` match jumping, star remapping, `.md` transcript export, and a backoff-aware offline draft queue.
+
+## Project Layout
 ```text
-Dixit/
-├── src/
-│   ├── main.py
-│   ├── persona.py
-│   ├── media.py
-│   ├── storage.py
-│   └── assets/
-│       └── icon.png
+dixit-flet-app/
 ├── pyproject.toml
-├── README.md
-└── .gitignore
+├── .gitignore
+└── src/
+    ├── main.py
+    ├── persona.py
+    ├── media.py
+    ├── storage.py
+    └── assets/
+        └── icon.png
