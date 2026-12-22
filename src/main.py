@@ -42,11 +42,13 @@ from storage import (
     detect_memory_suggestion,
     export_backup_json,
     find_conflicting_memory,
+    forget_archived_message,
     format_tagged_memory,
     format_transcript_markdown,
     get_session,
     import_backup_json,
     is_checkins_snoozed,
+    list_archived_previews,
     load_api_key,
     load_archived_messages,
     load_draft_queue,
@@ -426,19 +428,23 @@ def main(page: ft.Page):
         sync_header_state()
         page.update()
 
-    def delete_selected_messages(e=None):
-        selected = {i for i in selection_state["indices"] if 0 <= i < len(chat_history)}
-        if not selected:
-            return
-
-        removed_msgs = [chat_history[i] for i in sorted(selected)]
-        updated_archive = archive_deleted_messages(removed_msgs)
+    def _sync_archived_recall():
+        updated_archive = load_archived_messages()
         archived_recall.clear()
         archived_recall.extend(
             f"({entry.get('role', 'user')}) {entry.get('text', '')}"
             for entry in updated_archive
             if entry.get("text")
         )
+
+    def delete_selected_messages(e=None):
+        selected = {i for i in selection_state["indices"] if 0 <= i < len(chat_history)}
+        if not selected:
+            return
+
+        removed_msgs = [chat_history[i] for i in sorted(selected)]
+        archive_deleted_messages(removed_msgs)
+        _sync_archived_recall()
 
         chat_history[:] = [msg for i, msg in enumerate(chat_history) if i not in selected]
         starred_indices.clear()
@@ -458,6 +464,7 @@ def main(page: ft.Page):
     def clear_recall_archive(e=None):
         archived_recall.clear()
         save_archived_messages([])
+        refresh_archive_inspector_list()
         show_snack("Deleted-chat recall archive cleared.", duration=1500)
         page.update()
 
@@ -536,6 +543,93 @@ def main(page: ft.Page):
     def open_lightbox(img_path: str):
         lightbox_image.src = img_path
         lightbox_dialog.open = True
+        page.update()
+
+    # --- Recall Archive Inspector Dialog ---
+    archive_inspector_col = ft.Column(
+        spacing=6,
+        tight=True,
+        scroll=ft.ScrollMode.AUTO,
+        height=240,
+    )
+
+    def refresh_archive_inspector_list():
+        archive_inspector_col.controls.clear()
+        previews = list_archived_previews(limit=30)
+        if not previews:
+            archive_inspector_col.controls.append(
+                ft.Text(
+                    "Recall archive khali hai bhai.",
+                    size=12.5,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                )
+            )
+            return
+
+        for idx, item in enumerate(previews):
+            role_label = "You" if item.get("role") == "user" else "Dikshu"
+            meta = f"{item.get('date', '')} {item.get('timestamp', '')}".strip()
+            header = f"{role_label} • {meta}" if meta else role_label
+
+            def make_forget(i: int):
+                def _forget(e):
+                    forget_archived_message(i)
+                    _sync_archived_recall()
+                    refresh_archive_inspector_list()
+                    show_snack("Entry forgotten from recall.", duration=1300)
+                    page.update()
+                return _forget
+
+            archive_inspector_col.controls.append(
+                ft.Container(
+                    padding=8,
+                    border_radius=12,
+                    bgcolor=ft.Colors.SURFACE_CONTAINER,
+                    border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
+                    content=ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Column(
+                                spacing=2,
+                                tight=True,
+                                expand=True,
+                                controls=[
+                                    ft.Text(header, size=10.5, color=ft.Colors.ON_SURFACE_VARIANT),
+                                    ft.Text(item.get("text", ""), size=12.5),
+                                ],
+                            ),
+                            ft.IconButton(
+                                icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
+                                icon_size=18,
+                                tooltip="Forget this entry",
+                                style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+                                on_click=make_forget(idx),
+                            ),
+                        ],
+                    ),
+                )
+            )
+
+    def close_archive_inspector_dialog(e=None):
+        archive_inspector_dialog.open = False
+        page.update()
+
+    archive_inspector_dialog = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Recall Archive Inspector"),
+        content=ft.Container(width=340, content=archive_inspector_col),
+        actions=[
+            ft.TextButton("Forget All", on_click=clear_recall_archive),
+            ft.TextButton("Done", on_click=close_archive_inspector_dialog),
+        ],
+    )
+    page.overlay.append(archive_inspector_dialog)
+
+    def open_archive_inspector_dialog(e=None):
+        refresh_archive_inspector_list()
+        memory_dialog.open = False
+        archive_inspector_dialog.open = True
         page.update()
 
     # --- Memory Vault + Tags + Conflict/Dedup + Search + Edit + Backup/Restore ---
@@ -859,7 +953,7 @@ def main(page: ft.Page):
             ),
         ),
         actions=[
-            ft.TextButton("Forget Archive", on_click=clear_recall_archive),
+            ft.TextButton("Recall Archive", on_click=open_archive_inspector_dialog),
             ft.TextButton("Backup / Restore", on_click=open_backup_dialog),
             ft.TextButton("Done", on_click=close_memory_dialog),
         ],
@@ -2176,13 +2270,7 @@ def main(page: ft.Page):
 
     def clear_chat(e):
         archive_deleted_messages(chat_history)
-        updated_archive = load_archived_messages()
-        archived_recall.clear()
-        archived_recall.extend(
-            f"({entry.get('role', 'user')}) {entry.get('text', '')}"
-            for entry in updated_archive
-            if entry.get("text")
-        )
+        _sync_archived_recall()
         stop_any_active_audio(reset_position=True)
         chat_history.clear()
         save_history(chat_history)

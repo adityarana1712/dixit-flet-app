@@ -543,3 +543,32 @@ def archive_deleted_messages(removed_entries: list[dict]) -> list[dict]:
     trimmed = existing[-MAX_ARCHIVED_RECALL:]
     save_archived_messages(trimmed)
     return trimmed
+
+
+def list_archived_previews(limit: int = 20) -> list[dict[str, str]]:
+    """Returns compact UI-safe previews of archived deleted messages."""
+    entries = load_archived_messages()
+    sliced = entries[-max(1, int(limit)) :] if entries else []
+    return [
+        {
+            "role": str(item.get("role", "user")),
+            "text": str(item.get("text", "")),
+            "date": str(item.get("date", "")),
+            "timestamp": str(item.get("timestamp", "")),
+        }
+        for item in reversed(sliced)
+    ]
+
+
+def forget_archived_message(index_from_newest: int) -> list[dict]:
+    """Removes one archived recall entry (0 = newest preview) using atomic writes."""
+    entries = load_archived_messages()
+    if not entries:
+        return []
+    reversed_entries = list(reversed(entries))
+    if not (0 <= index_from_newest < len(reversed_entries)):
+        return entries
+    reversed_entries.pop(index_from_newest)
+    updated = list(reversed(reversed_entries))
+    save_archived_messages(updated)
+    return updated
