@@ -114,6 +114,8 @@ def sanitize_history_entries(raw_history: list) -> list:
             entry["timestamp"] = msg["timestamp"]
         if msg.get("date"):
             entry["date"] = msg["date"]
+        if msg.get("image_path"):
+            entry["image_path"] = msg["image_path"]
         cleaned.append(entry)
     return cleaned
 
@@ -259,6 +261,8 @@ def save_history(history: list) -> None:
             item["timestamp"] = msg["timestamp"]
         if msg.get("date"):
             item["date"] = msg["date"]
+        if msg.get("image_path"):
+            item["image_path"] = msg["image_path"]
         serializable.append(item)
 
     _atomic_write_json(_storage_file("dixit_chat_history.json"), serializable)
@@ -357,7 +361,7 @@ def mark_draft_attempt(drafts: list[dict], idx: int, now_epoch: float | None = N
 # === STORAGE SECTION 4: BACKUP, TRANSCRIPT EXPORT, STATS & VOICE FILES ===
 def export_backup_json(memories: list[str], history: list) -> str:
     payload = {
-        "version": 19,
+        "version": 20,
         "exported_at": datetime.now().isoformat(),
         "memories": [repair_mojibake(m) for m in memories],
         "history": sanitize_history_entries(history),
@@ -572,3 +576,23 @@ def forget_archived_message(index_from_newest: int) -> list[dict]:
     updated = list(reversed(reversed_entries))
     save_archived_messages(updated)
     return updated
+
+
+def restore_archived_message(index_from_newest: int) -> tuple[dict | None, list[dict]]:
+    """Pops one archived recall entry (0 = newest preview) and returns (history_msg, remaining_archive)."""
+    entries = load_archived_messages()
+    if not entries:
+        return None, []
+    reversed_entries = list(reversed(entries))
+    if not (0 <= index_from_newest < len(reversed_entries)):
+        return None, entries
+    picked = reversed_entries.pop(index_from_newest)
+    remaining = list(reversed(reversed_entries))
+    save_archived_messages(remaining)
+    restored_msg = {
+        "role": str(picked.get("role", "user")),
+        "parts": [{"text": repair_mojibake(str(picked.get("text", "")))}],
+        "timestamp": str(picked.get("timestamp", "")),
+        "date": str(picked.get("date", "")),
+    }
+    return restored_msg, remaining

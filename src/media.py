@@ -3,8 +3,11 @@ import base64
 import io
 import mimetypes
 import os
+import time
 
-from persona import tokenize_relevance
+import requests
+
+from persona import infer_mood_palette, tokenize_relevance
 
 SUPPORTED_DOC_EXTENSIONS = [
     "pdf",
@@ -78,7 +81,7 @@ def validate_attachment_guardrails(path: str, kind: str) -> tuple[bool, str | No
     return True, None
 
 
-# === MEDIA SECTION 2: ENCODING & DOCUMENT EXTRACTION ===
+# === MEDIA SECTION 2: ENCODING, DOCUMENT EXTRACTION & MOOD SCENE GENERATION ===
 def encode_image_file(path: str, max_dim: int = 1280) -> tuple[str, str]:
     ok, err = validate_attachment_guardrails(path, "image")
     if not ok:
@@ -147,11 +150,11 @@ def build_document_gemini_parts(path: str, max_chars: int = 12000) -> tuple[list
                 from pypdf import PdfReader  # type: ignore
 
                 reader = PdfReader(path)
-                pages = []
-                for idx, page in enumerate(reader.pages[:20], start=1):
-                    txt = (page.extract_text() or "").strip()
-                    if txt:
-                        pages.append(f"[Page {idx}]\n{txt}")
+                pages = [
+                    f"[Page {idx}]\n{(page.extract_text() or '').strip()}"
+                    for idx, page in enumerate(reader.pages[:20], start=1)
+                    if (page.extract_text() or "").strip()
+                ]
                 extracted = "\n\n".join(pages).strip()
                 if extracted:
                     return [{"text": f"[Document: {name}]\n{extracted[:max_chars]}"}], None
@@ -183,6 +186,167 @@ def build_document_gemini_parts(path: str, max_chars: int = 12000) -> tuple[list
     except Exception as ex:
         return None, f"`{name}` read karne mein error aaya: {ex}"
 
+
+def _render_procedural_landscape(
+    out_path: str,
+    prompt_text: str,
+    palette: dict,
+) -> tuple[str | None, str]:
+    """Draws a layered, atmospheric scene with Pillow (no flat circle/text-card look)."""
+    try:
+        import math
+        import random
+        from PIL import Image, ImageDraw, ImageFilter  # type: ignore
+
+        w, h = 1280, 720
+        seed = abs(hash((prompt_text.strip().lower(), palette["mood"]))) % (2**32)
+        rng = random.Random(seed)
+
+        lowered = (prompt_text or "").lower()
+        if "sunrise" in lowered or "morning" in lowered:
+            sky_top, sky_mid, horizon = (24, 38, 78), (214, 112, 76), (253, 206, 128)
+            sun_pos, sun_col = (int(w * 0.68), int(h * 0.46)), (255, 238, 196)
+            ridges = [
+                (0.56, (58, 52, 82), 0.0045, 36),
+                (0.65, (36, 38, 62), 0.0070, 28),
+                (0.76, (20, 24, 40), 0.0110, 22),
+            ]
+        elif palette["mood"] == "noir-detective":
+            sky_top, sky_mid, horizon = (10, 14, 24), (28, 36, 52), (96, 72, 34)
+            sun_pos, sun_col = (int(w * 0.28), int(h * 0.34)), (245, 178, 66)
+            ridges = [
+                (0.58, (20, 25, 36), 0.005, 24),
+                (0.70, (13, 17, 26), 0.009, 18),
+                (0.82, (8, 10, 16), 0.014, 14),
+            ]
+        else:
+            c0, c1 = palette["colors"]
+            sky_top = tuple(max(0, int(v * 0.65)) for v in c0)
+            sky_mid = c1
+            horizon = tuple(min(255, int(v * 1.35 + 35)) for v in palette["accent"])
+            sun_pos, sun_col = (int(w * 0.72), int(h * 0.42)), tuple(
+                min(255, int(v * 1.15 + 40)) for v in palette["accent"]
+            )
+            ridges = [
+                (0.57, tuple(max(0, int(v * 0.6)) for v in c1), 0.005, 34),
+                (0.68, tuple(max(0, int(v * 0.45)) for v in c0), 0.0085, 26),
+                (0.80, (10, 16, 24), 0.013, 18),
+            ]
+
+        img = Image.new("RGB", (w, h), sky_top)
+        draw = ImageDraw.Draw(img)
+
+        for y in range(h):
+            t = y / float(max(1, h - 1))
+            if t < 0.62:
+                k = t / 0.62
+                col = tuple(int(sky_top[i] + (sky_mid[i] - sky_top[i]) * k) for i in range(3))
+            else:
+                k = (t - 0.62) / 0.38
+                col = tuple(int(sky_mid[i] + (horizon[i] - sky_mid[i]) * k) for i in range(3))
+            draw.line([(0, y), (w, y)], fill=col)
+
+        glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(glow)
+        sx, sy = sun_pos
+        gdraw.ellipse([sx - 210, sy - 210, sx + 210, sy + 210], fill=(*sun_col, 70))
+        gdraw.ellipse([sx - 72, sy - 72, sx + 72, sy + 72], fill=(*sun_col, 220))
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=55))
+        img = Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
+        draw = ImageDraw.Draw(img)
+
+        for base_ratio, col, freq, amp in ridges:
+            phase = rng.uniform(0, math.tau)
+            pts = [(0, h)]
+            for x in range(0, w + 16, 16):
+                elev = (
+                    math.sin(x * freq + phase) * amp
+                    + math.cos(x * freq * 2.1 - phase * 0.5) * (amp * 0.45)
+                )
+                pts.append((x, int(h * base_ratio - elev)))
+            pts.extend([(w, h), (0, h)])
+            draw.polygon(pts, fill=col)
+
+            mist = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            mdraw = ImageDraw.Draw(mist)
+            my = int(h * base_ratio)
+            mdraw.rectangle([0, my - 14, w, my + 26], fill=(*horizon, 34))
+            mist = mist.filter(ImageFilter.GaussianBlur(radius=22))
+            img = Image.alpha_composite(img.convert("RGBA"), mist).convert("RGB")
+            draw = ImageDraw.Draw(img)
+
+        grain = Image.effect_noise((w, h), 18).convert("L")
+        grain_rgba = Image.merge("RGBA", (grain, grain, grain, grain.point(lambda p: int(p * 0.08))))
+        img = Image.alpha_composite(img.convert("RGBA"), grain_rgba).convert("RGB")
+
+        img.save(out_path, format="PNG", optimize=True)
+        return out_path, f"Mood: {palette['mood']} (Atmospheric Scene)"
+    except Exception as ex:
+        return None, f"Scene generate nahi ho paya: {ex}"
+
+
+def generate_mood_scene_image(
+    prompt_text: str,
+    storage_dir: str,
+    api_key: str = "",
+    lens_key: str = "Normal",
+    cid_mode: bool = False,
+) -> tuple[str | None, str]:
+    """Generates a realistic scene via Imagen if available, optional HF fallback, or layered Pillow art."""
+    palette = infer_mood_palette(prompt_text, lens_key=lens_key, cid_mode=cid_mode)
+    full_prompt = (
+        f"photorealistic {prompt_text.strip()}, {palette['style_hint']}, "
+        "35mm lens, natural color grading"
+    )
+    os.makedirs(storage_dir, exist_ok=True)
+    out_path = os.path.join(storage_dir, f"dixit_scene_{int(time.time() * 1000)}.png")
+
+    if api_key:
+        try:
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                "imagen-3.0-generate-002:predict"
+            )
+            res = requests.post(
+                url,
+                headers={"Content-Type": "application/json", "X-goog-api-key": api_key},
+                json={
+                    "instances": [{"prompt": full_prompt}],
+                    "parameters": {"sampleCount": 1, "aspectRatio": "16:9"},
+                },
+                timeout=25,
+            )
+            if res.ok:
+                preds = (res.json() or {}).get("predictions") or []
+                b64 = preds[0].get("bytesBase64Encoded") if preds else None
+                if b64:
+                    with open(out_path, "wb") as fh:
+                        fh.write(base64.b64decode(b64))
+                    return out_path, f"Mood: {palette['mood']} (Gemini Imagen)"
+        except Exception:
+            pass
+
+    hf_token = (os.getenv("HF_TOKEN") or "").strip()
+    if hf_token:
+        try:
+            hf_url = (
+                "https://router.huggingface.co/hf-inference/models/"
+                "black-forest-labs/FLUX.1-schnell"
+            )
+            res = requests.post(
+                hf_url,
+                headers={"Authorization": f"Bearer {hf_token}"},
+                json={"inputs": full_prompt},
+                timeout=35,
+            )
+            if res.ok and res.content:
+                with open(out_path, "wb") as fh:
+                    fh.write(res.content)
+                return out_path, f"Mood: {palette['mood']} (FLUX.1-schnell)"
+        except Exception:
+            pass
+
+    return _render_procedural_landscape(out_path, prompt_text, palette)
 
 # === MEDIA SECTION 3: SMART CONTEXT BUDGETING ===
 def estimate_message_weight(msg: dict, media_weight: int = INLINE_MEDIA_WEIGHT_CHARS) -> int:

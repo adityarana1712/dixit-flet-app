@@ -1,18 +1,26 @@
-# Dixit (Dikshu) — v19
+# Dixit (Dikshu) — v20.0.0
 
-Modular conversational companion app built with **Python**, **Flet**, and **Gemini SSE** (`adityarana1712/dixit-flet-app`), structured across `src/main.py`, `src/persona.py`, `src/media.py`, and `src/storage.py`.
+Modular conversational companion app built with **Python**, **Flet** (`1.1.3`), and **Gemini SSE** (`adityarana1712/dixit-flet-app`), structured across `src/main.py`, `src/persona.py`, `src/media.py`, and `src/storage.py`.
 
 ## Version Info
-* **App / Build Version:** `19.0.0` (Android `version_code = 19` in `pyproject.toml`)
-* **Backup Payload Version:** `19` (`export_backup_json()` in `src/storage.py`)
+* **App / Build Version:** `20.0.0` (Android `version_code = 20` in `pyproject.toml`)
+* **Backup Payload Version:** `20` (`export_backup_json()` in `src/storage.py`)
 * **App Icon:** Existing `src/assets/icon.png` kept as-is
 
-## Key Features
-* **SSE Streaming & Auto-Continuation:** Cancellable `streamGenerateContent?alt=sse` streaming with a live telemetry HUD (TTFC, approximate tokens, chars/sec) and `finishReason` continuation for incomplete replies.
-* **Reply Lenses & Follow-Ups:** Five lenses (`Normal`, `CID Dossier`, `Roast`, `TL;DR`, `Action Plan`) with per-lens temperature/token tuning and context-aware follow-up chips.
-* **Check-Ins, Quiet Hours & Snooze:** Active-session random check-ins with cooldown tracking (`dixit_checkin.json`), quiet-hours guard, 2-hour snooze (`dixit_snooze.json`), Focus/Quiet Mode (`dixit_settings.json`), and manual `Random Ping`.
-* **Memory Vault & Recall Archive Inspector:** Topic-tagged memories (`[exam]`, `[prep]`, `[routine]`, `[general]`) with conflict/dedup checks, atomic JSON writes (`os.replace`), selective message deletion with `dixit_archived_memory.json` recall, and an interactive **Recall Archive Inspector** to preview or forget individual archived entries.
-* **Media, Search & Queue:** Up to 15 validated attachments (photos with lightbox, docs, voice notes with single-player `ft.Audio`), in-chat search with `▲ / ▼` match jumping, star remapping, `.md` transcript export, and a backoff-aware offline draft queue.
+## What's New in v20.0.0
+* **Mood & On-Demand Scene Generation:** Generates mood-aware visuals via **Draw Scene** in the attachment drawer or natural-language triggers (`detect_image_request()`), with Gemini Imagen support, optional `HF_TOKEN` (`FLUX.1-schnell`) fallback, and a layered Pillow atmospheric landscape renderer (`_render_procedural_landscape()`).
+* **Direct Bubble Posting & Wider Lightbox:** Posts generated scene cards directly into Dikshu's chat thread with `scroll_to_bottom` support and a widescreen preview modal.
+* **Busy Guard & Import Alignment:** Added `scene_gen_state` concurrency protection in `src/main.py` and `infer_mood_palette()` / `detect_image_request()` in `src/persona.py`.
+
+## Core Features
+* **SSE Streaming & Auto-Continuation:** Cancellable `streamGenerateContent?alt=sse` streaming with TTFC/token telemetry HUD, `finishReason` continuation, 5 reply lenses, and follow-up chips.
+* **Check-Ins, Quiet Hours & Snooze:** Active-session random check-ins, quiet-hours guard, 2-hour snooze, Focus/Quiet Mode, and manual `Random Ping`.
+* **Memory Vault & Recall Archive Inspector:** Topic-tagged memories with conflict detection, atomic JSON writes, selective message deletion with `dixit_archived_memory.json` recall, single-entry forget, and one-tap restore.
+
+## Run & Build (PowerShell)
+```powershell
+.venv\Scripts\python.exe -m flet.cli run
+.venv\Scripts\python.exe -m flet.cli build apk --arch arm64-v8a --build-number 20 --build-version "20.0.0" --no-rich-output
 
 ## Project Layout
 ```text

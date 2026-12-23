@@ -17,6 +17,7 @@ from media import (
     encode_audio_file,
     encode_image_file,
     format_file_size,
+    generate_mood_scene_image,
     validate_attachment_guardrails,
 )
 from persona import (
@@ -27,6 +28,7 @@ from persona import (
     build_followup_suggestions,
     current_date_iso,
     current_timestamp,
+    detect_image_request,
     format_chat_day_label,
     generate_random_checkin,
     get_ambient_status,
@@ -45,6 +47,7 @@ from storage import (
     forget_archived_message,
     format_tagged_memory,
     format_transcript_markdown,
+    get_app_storage_dir,
     get_session,
     import_backup_json,
     is_checkins_snoozed,
@@ -63,6 +66,7 @@ from storage import (
     peek_next_ready_draft,
     repair_mojibake,
     reset_session,
+    restore_archived_message,
     sanitize_history_entries,
     save_archived_messages,
     save_device_key,
@@ -257,6 +261,7 @@ def main(page: ft.Page):
     recording_state = {"active": False, "path": None, "seconds": 0, "stop_event": None}
     stream_control = {"cancel_event": None, "active": False}
     drawer_state = {"open": False}
+    scene_gen_state = {"busy": False}
     chat_search_state = {
         "open": False,
         "query": "",
@@ -516,8 +521,8 @@ def main(page: ft.Page):
     # --- Lightbox for Images ---
     lightbox_image = ft.Image(
         src="",
-        width=360,
-        height=420,
+        width=760,
+        height=430,
         fit=ft.BoxFit.CONTAIN,
         border_radius=12,
     )
@@ -529,7 +534,8 @@ def main(page: ft.Page):
     lightbox_dialog = ft.AlertDialog(
         modal=False,
         content=ft.Container(
-            padding=4,
+            width=780,
+            padding=6,
             content=ft.Column(
                 tight=True,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
@@ -545,7 +551,7 @@ def main(page: ft.Page):
         lightbox_dialog.open = True
         page.update()
 
-    # --- Recall Archive Inspector Dialog ---
+    # --- Recall Archive Inspector Dialog (Restore + Forget) ---
     archive_inspector_col = ft.Column(
         spacing=6,
         tight=True,
@@ -570,6 +576,19 @@ def main(page: ft.Page):
             role_label = "You" if item.get("role") == "user" else "Dikshu"
             meta = f"{item.get('date', '')} {item.get('timestamp', '')}".strip()
             header = f"{role_label} • {meta}" if meta else role_label
+
+            def make_restore(i: int):
+                def _restore(e):
+                    restored_msg, _ = restore_archived_message(i)
+                    if restored_msg:
+                        chat_history.append(restored_msg)
+                        save_history(sanitize_history_entries(chat_history))
+                        _sync_archived_recall()
+                        refresh_archive_inspector_list()
+                        render_saved_chat()
+                        show_snack("Message restored to chat ↩️", duration=1500)
+                        page.update()
+                return _restore
 
             def make_forget(i: int):
                 def _forget(e):
@@ -598,6 +617,13 @@ def main(page: ft.Page):
                                     ft.Text(header, size=10.5, color=ft.Colors.ON_SURFACE_VARIANT),
                                     ft.Text(item.get("text", ""), size=12.5),
                                 ],
+                            ),
+                            ft.IconButton(
+                                icon=ft.Icons.RESTORE_ROUNDED,
+                                icon_size=18,
+                                tooltip="Restore to chat",
+                                style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
+                                on_click=make_restore(idx),
                             ),
                             ft.IconButton(
                                 icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
@@ -2722,6 +2748,75 @@ def main(page: ft.Page):
         plus_btn.icon = ft.Icons.CLOSE_ROUNDED if drawer_state["open"] else ft.Icons.ADD_ROUNDED
         page.update()
 
+    def generate_mood_scene_action(prompt_override: str | None = None):
+        close_drawer_if_open()
+        if scene_gen_state["busy"] or stream_control["active"]:
+            return
+        raw_prompt = (
+            prompt_override if prompt_override is not None else (user_input.value or "")
+        ).strip()
+        if not raw_prompt:
+            raw_prompt = "Aaj ka vibe aur mood dikhane wala scene bana de"
+        if prompt_override is None:
+            user_input.value = ""
+            sync_composer_controls()
+
+        scene_gen_state["busy"] = True
+        set_inputs_enabled(False)
+        sync_header_state("Generating mood scene...")
+        show_snack("Mood scene bana raha hoon 🎨", duration=1400)
+        page.update()
+
+        async def _worker():
+            try:
+                img_path, meta = await asyncio.to_thread(
+                    generate_mood_scene_image,
+                    raw_prompt,
+                    get_app_storage_dir(),
+                    load_api_key(),
+                    active_lens_state["key"],
+                    cid_mode_state["active"],
+                )
+                if img_path and os.path.exists(img_path):
+                    reply_ts = current_timestamp()
+                    reply_date = current_date_iso()
+                    caption = f"Ye le bhai — {meta}"
+                    chat_history.append(
+                        {
+                            "role": "model",
+                            "parts": [{"text": f"[{caption}]"}],
+                            "timestamp": reply_ts,
+                            "date": reply_date,
+                        }
+                    )
+                    reply_idx = len(chat_history) - 1
+                    save_history(sanitize_history_entries(chat_history))
+
+                    if hero_intro_card in chat_list.controls:
+                        chat_list.controls.remove(hero_intro_card)
+
+                    add_bubble(
+                        caption,
+                        is_user=False,
+                        image_paths=[os.path.abspath(img_path)],
+                        timestamp=reply_ts,
+                        date_iso=reply_date,
+                        msg_index=reply_idx,
+                        is_cid_case=cid_mode_state["active"],
+                    )
+                    page.update()
+                    await force_scroll_bottom(True)
+                    show_snack(f"Scene posted ({meta})", duration=1800)
+                else:
+                    show_snack(meta, duration=2400)
+            finally:
+                scene_gen_state["busy"] = False
+                set_inputs_enabled(True)
+                sync_header_state()
+                page.update()
+
+        page.run_task(_worker)
+
     async def pick_image(e):
         close_drawer_if_open()
         files = await file_picker.pick_files(
@@ -3260,6 +3355,15 @@ def main(page: ft.Page):
         if not text and not batch_attachments:
             return
 
+        if not batch_attachments:
+            img_req = detect_image_request(text)
+            if img_req:
+                if override_text is None:
+                    user_input.value = ""
+                    sync_composer_controls()
+                generate_mood_scene_action(img_req)
+                return
+
         if chat_search_state["open"] or chat_search_state["query"] or chat_search_state["starred_only"]:
             chat_search_state["query"] = ""
             chat_search_state["starred_only"] = False
@@ -3414,6 +3518,12 @@ def main(page: ft.Page):
             controls=[
                 _drawer_tile(ft.Icons.ADD_PHOTO_ALTERNATE_ROUNDED, "Photos", pick_image),
                 _drawer_tile(ft.Icons.ATTACH_FILE_ROUNDED, "Docs", pick_document),
+                _drawer_tile(
+                    ft.Icons.AUTO_AWESOME_ROUNDED,
+                    "Draw Scene",
+                    lambda e: generate_mood_scene_action(),
+                    tint=ft.Colors.CYAN,
+                ),
                 _drawer_tile(
                     ft.Icons.SEARCH_ROUNDED,
                     "CID Mode",

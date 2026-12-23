@@ -1,4 +1,4 @@
-# === PERSONA SECTION 1: CONSTANTS, LENSES & PER-LENS TUNING ===
+﻿# === PERSONA SECTION 1: CONSTANTS, LENSES & PER-LENS TUNING ===
 import random
 import re
 from datetime import date, datetime
@@ -58,6 +58,11 @@ _STOPWORDS = {
     "hai", "hain", "tha", "thi", "aur", "par", "mein", "mai", "kya", "bhi",
 }
 
+_IMAGE_REQUEST_PATTERNS = (
+    "draw ", "generate image", "create image", "make an image", "picture bana",
+    "photo bana", "scene bana", "sketch ", "illustrate ", "image dikha",
+)
+
 
 def get_lens_generation_config(lens_key: str, use_cid: bool = False) -> dict[str, float | int]:
     effective_key = "CID Dossier" if use_cid and lens_key == "Normal" else lens_key
@@ -65,6 +70,47 @@ def get_lens_generation_config(lens_key: str, use_cid: bool = False) -> dict[str
     return {
         "temperature": float(cfg["temperature"]),
         "maxOutputTokens": int(cfg["maxOutputTokens"]),
+    }
+
+
+def detect_image_request(text: str) -> str | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    lowered = raw.lower()
+    if any(pat in lowered for pat in _IMAGE_REQUEST_PATTERNS):
+        return raw
+    return None
+
+
+def infer_mood_palette(text: str, lens_key: str = "Normal", cid_mode: bool = False) -> dict:
+    lowered = (text or "").lower()
+    if cid_mode or lens_key == "CID Dossier":
+        return {
+            "mood": "noir-detective",
+            "colors": ((18, 24, 38), (92, 62, 16)),
+            "accent": (245, 158, 11),
+            "style_hint": "moody noir detective dossier lighting, rain-slicked clue board, amber rim light",
+        }
+    if lens_key == "Roast":
+        return {
+            "mood": "playful-neon",
+            "colors": ((42, 14, 48), (168, 42, 82)),
+            "accent": (251, 113, 133),
+            "style_hint": "bold comic-book editorial illustration, vibrant magenta and cyan highlights",
+        }
+    if any(k in lowered for k in ("stress", "overthink", "tired", "anxious", "exam", "late")):
+        return {
+            "mood": "calm-dusk",
+            "colors": ((15, 23, 42), (30, 64, 104)),
+            "accent": (56, 189, 248),
+            "style_hint": "soothing Himalayan twilight scene, warm desk lamp, quiet focus atmosphere",
+        }
+    return {
+        "mood": "chai-cinematic",
+        "colors": ((12, 24, 36), (16, 94, 102)),
+        "accent": (34, 211, 238),
+        "style_hint": "clean cinematic concept art, crisp lighting, atmospheric depth, no watermarks",
     }
 
 
@@ -161,46 +207,22 @@ def get_contextual_starters(now: datetime | None = None) -> list[tuple[str, str]
 
 
 def build_followup_suggestions(last_reply: str, lens_key: str = "Normal") -> list[tuple[str, str]]:
-    """Generates up to 3 quick follow-up chips tailored to Dixit's latest reply and active lens."""
     clean = " ".join((last_reply or "").split()).strip()
     if not clean:
         return []
-
     lowered = clean.lower()
     suggestions: list[tuple[str, str]] = []
-
     if any(k in lowered for k in ("plan", "step", "checklist", "schedule", "routine", "exam", "prep")):
-        suggestions.append((
-            "Step-by-step checklist",
-            "Is plan ko ek crisp, actionable step-by-step checklist mein tod de bhai.",
-        ))
+        suggestions.append(("Step-by-step checklist", "Is plan ko ek crisp, actionable step-by-step checklist mein tod de bhai."))
     elif any(k in lowered for k in ("error", "bug", "issue", "fix", "code", "crash")):
-        suggestions.append((
-            "Root cause & fix",
-            "Iska exact root cause aur sabse clean fix kya hoga Hinglish mein samjha de.",
-        ))
+        suggestions.append(("Root cause & fix", "Iska exact root cause aur sabse clean fix kya hoga Hinglish mein samjha de."))
     else:
-        suggestions.append((
-            "Aur detail mein bata",
-            "Is baat ko thoda aur practical example ke saath detail mein samjha de bhai.",
-        ))
-
+        suggestions.append(("Aur detail mein bata", "Is baat ko thoda aur practical example ke saath detail mein samjha de bhai."))
     if lens_key != "CID Dossier":
-        suggestions.append((
-            "CID Dossier check",
-            "Ab is poori baat ka CID mode mein Pehli Nazar, Barikiyaan aur Final Verdict de!",
-        ))
+        suggestions.append(("CID Dossier check", "Ab is poori baat ka CID mode mein Pehli Nazar, Barikiyaan aur Final Verdict de!"))
     else:
-        suggestions.append((
-            "Short TL;DR",
-            "Iska 3 bullet point mein crisp TL;DR nikaal de bhai.",
-        ))
-
-    suggestions.append((
-        "Friendly roast",
-        "Is pe ek halka-phulka dostana roast maar de bhai 😄",
-    ))
-
+        suggestions.append(("Short TL;DR", "Iska 3 bullet point mein crisp TL;DR nikaal de bhai."))
+    suggestions.append(("Friendly roast", "Is pe ek halka-phulka dostana roast maar de bhai 😄"))
     return suggestions[:3]
 
 
@@ -208,13 +230,9 @@ def generate_random_checkin(
     memories: list[str] | None = None,
     now: datetime | None = None,
 ) -> tuple[str, str]:
-    """Returns (label, message_text) for a random unprompted Dikshu check-in."""
     current = now or datetime.now()
     hour = current.hour
-    mem_hint = ""
-    if memories:
-        mem_hint = f" (Waise mujhe yaad aaya: {random.choice(memories[:5])})"
-
+    mem_hint = f" (Waise mujhe yaad aaya: {random.choice(memories[:5])})" if memories else ""
     if 5 <= hour < 12:
         pool = [
             f"Oye Ashu! Subah-subah kya scene hai? Chai-nashta hua ya seedha kaam/padhai pe lag gaya?{mem_hint}",
@@ -230,7 +248,6 @@ def generate_random_checkin(
             f"Arey bhai, raat ka kya scene chal raha hai? Overthinking toh nahi shuru ho gayi?{mem_hint}",
             "Dikshu here on random night patrol—sab badhiya chal raha hai ya kuch share karna hai?",
         ]
-
     return ("Random Ping", random.choice(pool))
 
 
@@ -256,12 +273,10 @@ def rank_relevant_memories(query: str, memories: list[str], top_n: int = 8) -> l
     q_tokens = tokenize_relevance(query)
     if not q_tokens:
         return list(memories[:top_n])
-
     scored: list[tuple[int, int, str]] = []
     for idx, mem in enumerate(memories):
         overlap = len(q_tokens & tokenize_relevance(mem))
         scored.append((overlap, -idx, mem))
-
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [item[2] for item in scored[:top_n]]
 
@@ -275,7 +290,6 @@ def get_dynamic_system_prompt(
     today = date.today()
     age = calculate_dixit_age(today)
     today_str = today.strftime("%B %d, %Y")
-
     base_prompt = (
         f"You are Dixit (nickname: Dikshu), an Indian cousin and best friend born on February 25, 1999. "
         f"Today's date is {today_str}, so you are currently {age} years old. "
@@ -283,7 +297,6 @@ def get_dynamic_system_prompt(
         "like a real supportive brother/cousin—never robotic, preachy, or overly formal. "
         "Always finish every sentence, bullet, and checklist point completely—never cut off mid-word or mid-thought."
     )
-
     if cid_mode:
         base_prompt += (
             "\n\nCID DETECTIVE MODE IS ACTIVE: Respond like a sharp, dramatic yet clever CID investigator "
@@ -292,12 +305,10 @@ def get_dynamic_system_prompt(
             "**Barikiyaan:** (key clues, details, or inconsistencies)\n"
             "**Final Verdict:** (clear actionable conclusion)"
         )
-
     ranked_mems = rank_relevant_memories(query_hint, memories or [], top_n=8)
     if ranked_mems:
         mem_lines = "\n".join(f"- {m}" for m in ranked_mems)
         base_prompt += f"\n\nThings you remember about Ashu / past context:\n{mem_lines}"
-
     ranked_archive = rank_relevant_memories(query_hint, archived_memories or [], top_n=6)
     if ranked_archive:
         arch_lines = "\n".join(f"- {m}" for m in ranked_archive)
@@ -305,5 +316,4 @@ def get_dynamic_system_prompt(
             "\n\nMessages Ashu deleted from the visible chat screen, but you still privately remember:\n"
             f"{arch_lines}"
         )
-
     return base_prompt
