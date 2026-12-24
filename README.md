@@ -22,6 +22,8 @@ Modular conversational companion app built with **Python**, **Flet** (`1.1.3`), 
 .venv\Scripts\python.exe -m flet.cli run
 .venv\Scripts\python.exe -m flet.cli build apk --arch arm64-v8a --build-number 21 --build-version "20.1.0" --no-rich-output
 
+> **Note:** Dixit (Dikshu) is a **personal build / engineering case study** tuned around a custom Hinglish cousin/buddy persona (defaulting to the name `Ashu`). If you fork or run it for yourself, you can swap the persona copy, greeting, and prompts inside `src/persona.py`.
+
 ## Project Layout
 ```text
 dixit-flet-app/
