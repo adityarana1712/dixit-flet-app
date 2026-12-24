@@ -3,6 +3,9 @@ import random
 import re
 from datetime import date, datetime
 
+APP_VERSION = "20.1.0"
+BACKUP_SCHEMA_VERSION = 21
+
 BIRTH_DATE = date(1999, 2, 25)
 MAX_MEMORIES = 20
 MEMORY_TAGS = ("exam", "prep", "routine", "general")
@@ -112,6 +115,14 @@ def infer_mood_palette(text: str, lens_key: str = "Normal", cid_mode: bool = Fal
         "accent": (34, 211, 238),
         "style_hint": "clean cinematic concept art, crisp lighting, atmospheric depth, no watermarks",
     }
+
+
+def build_scene_caption_preset(prompt_text: str, meta: str, lens_key: str = "Normal") -> str:
+    clean_prompt = " ".join((prompt_text or "").split()).strip()
+    if len(clean_prompt) > 72:
+        clean_prompt = clean_prompt[:69].rstrip() + "..."
+    lens_tag = f" [{lens_key}]" if lens_key and lens_key != "Normal" else ""
+    return f"Ye le bhai — {meta}{lens_tag} • \"{clean_prompt}\""
 
 
 # === PERSONA SECTION 2: TIME, AGE, STARTERS, FOLLOW-UPS & RANDOM CHECK-INS ===

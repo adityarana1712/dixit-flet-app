@@ -1,16 +1,16 @@
-# Dixit (Dikshu) — v20.0.0
+# Dixit (Dikshu) — v20.1.0
 
-Modular conversational companion app built with **Python**, **Flet** (`1.1.3`), and **Gemini SSE** (`adityarana1712/dixit-flet-app`), structured across `src/main.py`, `src/persona.py`, `src/media.py`, and `src/storage.py`.
+Modular conversational companion app built with **Python**, **Flet** (`1.1.3`), and **Gemini SSE** (`adityarana1712/dixit-flet-app`), structured across `src/persona.py`, `src/media.py`, `src/storage.py`, and `src/main.py`.
 
 ## Version Info
-* **App / Build Version:** `20.0.0` (Android `version_code = 20` in `pyproject.toml`)
-* **Backup Payload Version:** `20` (`export_backup_json()` in `src/storage.py`)
+* **App / Build Version:** `20.1.0` (Android `version_code = 21` in `pyproject.toml`)
+* **Backup Payload Version:** `21` (`export_backup_json()` in `src/storage.py`)
 * **App Icon:** Existing `src/assets/icon.png` kept as-is
 
-## What's New in v20.0.0
-* **Mood & On-Demand Scene Generation:** Generates mood-aware visuals via **Draw Scene** in the attachment drawer or natural-language triggers (`detect_image_request()`), with Gemini Imagen support, optional `HF_TOKEN` (`FLUX.1-schnell`) fallback, and a layered Pillow atmospheric landscape renderer (`_render_procedural_landscape()`).
-* **Direct Bubble Posting & Wider Lightbox:** Posts generated scene cards directly into Dikshu's chat thread with `scroll_to_bottom` support and a widescreen preview modal.
-* **Busy Guard & Import Alignment:** Added `scene_gen_state` concurrency protection in `src/main.py` and `infer_mood_palette()` / `detect_image_request()` in `src/persona.py`.
+## What's New in v20.1.0
+* **Scene Caption Presets:** `build_scene_caption_preset()` formats generated image captions with mood metadata, active reply lens, and trimmed prompt context.
+* **Orphaned Scene Pruning:** `prune_orphaned_scene_images()` keeps the newest scene renders while removing unreferenced `dixit_scene_*.png` files after posting.
+* **Mood & On-Demand Scene Generation:** Supports **Draw Scene** in the attachment drawer or prompt triggers (`detect_image_request()`) via Gemini Imagen, optional `HF_TOKEN` (`FLUX.1-schnell`), and layered Pillow atmospheric landscapes (`_render_procedural_landscape()`).
 
 ## Core Features
 * **SSE Streaming & Auto-Continuation:** Cancellable `streamGenerateContent?alt=sse` streaming with TTFC/token telemetry HUD, `finishReason` continuation, 5 reply lenses, and follow-up chips.
@@ -20,7 +20,7 @@ Modular conversational companion app built with **Python**, **Flet** (`1.1.3`), 
 ## Run & Build (PowerShell)
 ```powershell
 .venv\Scripts\python.exe -m flet.cli run
-.venv\Scripts\python.exe -m flet.cli build apk --arch arm64-v8a --build-number 20 --build-version "20.0.0" --no-rich-output
+.venv\Scripts\python.exe -m flet.cli build apk --arch arm64-v8a --build-number 21 --build-version "20.1.0" --no-rich-output
 
 ## Project Layout
 ```text

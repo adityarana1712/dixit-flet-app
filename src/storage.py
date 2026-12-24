@@ -7,26 +7,14 @@ from datetime import datetime
 
 import requests
 
-from persona import MAX_MEMORIES, infer_memory_tag, tokenize_relevance
+from persona import BACKUP_SCHEMA_VERSION, MAX_MEMORIES, infer_memory_tag, tokenize_relevance
 
 MAX_ARCHIVED_RECALL = 80
 _SESSION: requests.Session | None = None
 
 MEMORY_TRIGGER_PHRASES = (
-    "i like",
-    "i love",
-    "i hate",
-    "i prefer",
-    "i am ",
-    "i'm ",
-    "my goal",
-    "my plan",
-    "remember ",
-    "mera ",
-    "meri ",
-    "mujhe ",
-    "main ",
-    "mai ",
+    "i like", "i love", "i hate", "i prefer", "i am ", "i'm ",
+    "my goal", "my plan", "remember ", "mera ", "meri ", "mujhe ", "main ", "mai ",
 )
 
 
@@ -70,11 +58,13 @@ def get_session() -> requests.Session:
 
 def reset_session() -> requests.Session:
     global _SESSION
-    if _SESSION is not None:
-        try:
-            _SESSION.close()
-        except Exception:
-            pass
+    if _SESSION is None:
+        _SESSION = requests.Session()
+        return _SESSION
+    try:
+        _SESSION.close()
+    except Exception:
+        pass
     _SESSION = requests.Session()
     return _SESSION
 
@@ -114,8 +104,6 @@ def sanitize_history_entries(raw_history: list) -> list:
             entry["timestamp"] = msg["timestamp"]
         if msg.get("date"):
             entry["date"] = msg["date"]
-        if msg.get("image_path"):
-            entry["image_path"] = msg["image_path"]
         cleaned.append(entry)
     return cleaned
 
@@ -151,14 +139,12 @@ def detect_memory_suggestion(user_text: str) -> str | None:
 
 
 def find_conflicting_memory(candidate: str, memories: list[str]) -> tuple[int, str] | None:
-    """Returns (index, existing_memory) if a near-duplicate or overlapping topic already exists."""
     cand_clean = format_tagged_memory(candidate).lower()
     if not cand_clean:
         return None
     cand_tokens = tokenize_relevance(cand_clean)
     if not cand_tokens:
         return None
-
     best_idx = -1
     best_ratio = 0.0
     for idx, existing in enumerate(memories):
@@ -174,10 +160,7 @@ def find_conflicting_memory(candidate: str, memories: list[str]) -> tuple[int, s
         if overlap >= 2 and jaccard >= 0.45 and jaccard > best_ratio:
             best_ratio = jaccard
             best_idx = idx
-
-    if best_idx >= 0:
-        return best_idx, memories[best_idx]
-    return None
+    return (best_idx, memories[best_idx]) if best_idx >= 0 else None
 
 
 # === STORAGE SECTION 3: KEYS, HISTORY, MEMORIES, STARS & DRAFT QUEUE ===
@@ -186,8 +169,7 @@ def load_saved_device_key() -> str:
     try:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            return str(data.get("api_key", "")).strip()
+                return str(json.load(fh).get("api_key", "")).strip()
     except Exception:
         pass
     return ""
@@ -201,11 +183,9 @@ def load_api_key() -> str:
     saved = load_saved_device_key()
     if saved:
         return saved
-
     env_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if env_key:
         return env_key
-
     for candidate in (".env", os.path.join("..", ".env")):
         if os.path.exists(candidate):
             try:
@@ -216,21 +196,15 @@ def load_api_key() -> str:
                             return line.split("=", 1)[1].strip().strip('"').strip("'")
             except Exception:
                 pass
-
-    for cfg_path in (
-        os.path.join("src", "assets", "config.json"),
-        os.path.join("assets", "config.json"),
-    ):
+    for cfg_path in (os.path.join("src", "assets", "config.json"), os.path.join("assets", "config.json")):
         if os.path.exists(cfg_path):
             try:
                 with open(cfg_path, "r", encoding="utf-8") as fh:
-                    cfg = json.load(fh)
-                val = str(cfg.get("GEMINI_API_KEY", "")).strip()
+                    val = str(json.load(fh).get("GEMINI_API_KEY", "")).strip()
                 if val:
                     return val
             except Exception:
                 pass
-
     return ""
 
 
@@ -250,21 +224,13 @@ def load_history() -> list:
 def save_history(history: list) -> None:
     serializable = []
     for msg in sanitize_history_entries(history):
-        text_only_parts = [p for p in msg.get("parts", []) if "text" in p]
-        if not text_only_parts:
-            text_only_parts = [{"text": "[Media attachment]"}]
-        item = {
-            "role": msg.get("role", "user"),
-            "parts": text_only_parts,
-        }
+        text_only_parts = [p for p in msg.get("parts", []) if "text" in p] or [{"text": "[Media attachment]"}]
+        item = {"role": msg.get("role", "user"), "parts": text_only_parts}
         if msg.get("timestamp"):
             item["timestamp"] = msg["timestamp"]
         if msg.get("date"):
             item["date"] = msg["date"]
-        if msg.get("image_path"):
-            item["image_path"] = msg["image_path"]
         serializable.append(item)
-
     _atomic_write_json(_storage_file("dixit_chat_history.json"), serializable)
 
 
@@ -332,17 +298,12 @@ def save_draft_queue(drafts: list[dict]) -> None:
     _atomic_write_json(_storage_file("dixit_draft_queue.json"), clean)
 
 
-def peek_next_ready_draft(
-    drafts: list[dict],
-    min_retry_gap_seconds: float = 15.0,
-    now_epoch: float | None = None,
-) -> tuple[int, dict | None]:
+def peek_next_ready_draft(drafts: list[dict], min_retry_gap_seconds: float = 15.0, now_epoch: float | None = None):
     now = time.time() if now_epoch is None else float(now_epoch)
     for idx, item in enumerate(drafts or []):
         if not isinstance(item, dict) or not str(item.get("text", "")).strip():
             continue
-        last_attempt = float(item.get("last_attempt_ts", 0.0) or 0.0)
-        if (now - last_attempt) >= max(0.0, float(min_retry_gap_seconds)):
+        if (now - float(item.get("last_attempt_ts", 0.0) or 0.0)) >= max(0.0, float(min_retry_gap_seconds)):
             return idx, item
     return -1, None
 
@@ -358,10 +319,10 @@ def mark_draft_attempt(drafts: list[dict], idx: int, now_epoch: float | None = N
     return drafts
 
 
-# === STORAGE SECTION 4: BACKUP, TRANSCRIPT EXPORT, STATS & VOICE FILES ===
+# === STORAGE SECTION 4: BACKUP, TRANSCRIPT EXPORT, STATS & MEDIA FILES ===
 def export_backup_json(memories: list[str], history: list) -> str:
     payload = {
-        "version": 20,
+        "version": BACKUP_SCHEMA_VERSION,
         "exported_at": datetime.now().isoformat(),
         "memories": [repair_mojibake(m) for m in memories],
         "history": sanitize_history_entries(history),
@@ -388,50 +349,64 @@ def format_transcript_markdown(history: list) -> str:
     lines = ["# Dixit Chat Transcript", ""]
     for msg in history or []:
         who = "You" if msg.get("role") == "user" else "Dikshu"
-        ts = msg.get("timestamp", "")
-        dt = msg.get("date", "")
-        body = " ".join(
-            repair_mojibake(str(p.get("text", "")))
-            for p in msg.get("parts", [])
-            if isinstance(p, dict) and "text" in p
-        ).strip()
+        body = " ".join(repair_mojibake(str(p.get("text", ""))) for p in msg.get("parts", []) if isinstance(p, dict) and "text" in p).strip()
         if body:
-            meta = f" ({dt} {ts})".strip()
-            lines.append(f"**{who}**{meta}: {body}")
-            lines.append("")
+            meta = f" ({msg.get('date', '')} {msg.get('timestamp', '')})".strip()
+            lines.append(f"**{who}**{meta}: {body}\n")
     return "\n".join(lines).strip()
 
 
 def save_transcript_markdown_file(history: list) -> str:
-    storage_dir = get_app_storage_dir()
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_path = os.path.join(storage_dir, f"dixit_transcript_{stamp}.md")
+    out_path = os.path.join(get_app_storage_dir(), f"dixit_transcript_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md")
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(format_transcript_markdown(history) + "\n")
     return out_path
 
 
 def compute_session_stats(history: list, memories: list[str], starred_count: int = 0) -> dict[str, int]:
-    user_msgs = sum(1 for m in history if m.get("role") == "user")
-    bot_msgs = sum(1 for m in history if m.get("role") != "user")
     return {
-        "user_messages": user_msgs,
-        "bot_messages": bot_msgs,
+        "user_messages": sum(1 for m in history if m.get("role") == "user"),
+        "bot_messages": sum(1 for m in history if m.get("role") != "user"),
         "memory_count": len(memories),
         "starred_count": starred_count,
     }
 
 
 def new_voice_note_path() -> str:
-    stamp = int(time.time() * 1000)
-    return _storage_file(f"dixit_voice_{stamp}.wav")
+    return _storage_file(f"dixit_voice_{int(time.time() * 1000)}.wav")
+
+
+def prune_orphaned_scene_images(referenced_paths: set[str] | None = None, keep_latest: int = 12) -> int:
+    removed = 0
+    try:
+        storage_dir = get_app_storage_dir()
+        keep_set = {os.path.abspath(p) for p in (referenced_paths or set()) if p}
+        scenes = [
+            os.path.join(storage_dir, fname)
+            for fname in os.listdir(storage_dir)
+            if fname.startswith("dixit_scene_") and fname.endswith(".png")
+        ]
+        scenes.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        for idx, path in enumerate(scenes):
+            if idx < max(0, keep_latest) or os.path.abspath(path) in keep_set:
+                continue
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return removed
 
 
 def cleanup_voice_recordings() -> None:
     try:
         storage_dir = get_app_storage_dir()
         for fname in os.listdir(storage_dir):
-            if fname.startswith("dixit_voice_") and fname.endswith(".wav"):
+            if (fname.startswith("dixit_voice_") and fname.endswith(".wav")) or (
+                fname.startswith("dixit_scene_") and fname.endswith(".png")
+            ):
                 try:
                     os.remove(os.path.join(storage_dir, fname))
                 except OSError:
@@ -446,8 +421,7 @@ def load_last_checkin_ts() -> float:
     try:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            return float(data.get("last_ts", 0.0))
+                return float(json.load(fh).get("last_ts", 0.0))
     except Exception:
         pass
     return 0.0
@@ -469,8 +443,7 @@ def is_checkins_snoozed(now_epoch: float | None = None) -> bool:
     try:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            return now < float(data.get("snooze_until", 0.0))
+                return now < float(json.load(fh).get("snooze_until", 0.0))
     except Exception:
         pass
     return False
@@ -481,8 +454,7 @@ def load_quiet_mode() -> bool:
     try:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            return bool(data.get("quiet_mode", False))
+                return bool(json.load(fh).get("quiet_mode", False))
     except Exception:
         pass
     return False
@@ -522,35 +494,27 @@ def save_archived_messages(entries: list[dict]) -> None:
 
 
 def archive_deleted_messages(removed_entries: list[dict]) -> list[dict]:
-    """Appends removed chat entries to the recall archive and returns the updated list."""
     existing = load_archived_messages()
     now_iso = datetime.now().isoformat()
     for msg in removed_entries or []:
         if not isinstance(msg, dict):
             continue
-        body = " ".join(
-            repair_mojibake(str(p.get("text", "")))
-            for p in msg.get("parts", [])
-            if isinstance(p, dict) and "text" in p
-        ).strip()
+        body = " ".join(repair_mojibake(str(p.get("text", ""))) for p in msg.get("parts", []) if isinstance(p, dict) and "text" in p).strip()
         if not body or body.startswith("Arey yaar, network hang ho gaya"):
             continue
-        existing.append(
-            {
-                "role": str(msg.get("role", "user")),
-                "text": format_memory_snippet(body, limit=240),
-                "timestamp": str(msg.get("timestamp", "")),
-                "date": str(msg.get("date", "")),
-                "archived_at": now_iso,
-            }
-        )
+        existing.append({
+            "role": str(msg.get("role", "user")),
+            "text": format_memory_snippet(body, limit=240),
+            "timestamp": str(msg.get("timestamp", "")),
+            "date": str(msg.get("date", "")),
+            "archived_at": now_iso,
+        })
     trimmed = existing[-MAX_ARCHIVED_RECALL:]
     save_archived_messages(trimmed)
     return trimmed
 
 
 def list_archived_previews(limit: int = 20) -> list[dict[str, str]]:
-    """Returns compact UI-safe previews of archived deleted messages."""
     entries = load_archived_messages()
     sliced = entries[-max(1, int(limit)) :] if entries else []
     return [
@@ -565,29 +529,27 @@ def list_archived_previews(limit: int = 20) -> list[dict[str, str]]:
 
 
 def forget_archived_message(index_from_newest: int) -> list[dict]:
-    """Removes one archived recall entry (0 = newest preview) using atomic writes."""
     entries = load_archived_messages()
     if not entries:
         return []
-    reversed_entries = list(reversed(entries))
-    if not (0 <= index_from_newest < len(reversed_entries)):
+    rev = list(reversed(entries))
+    if not (0 <= index_from_newest < len(rev)):
         return entries
-    reversed_entries.pop(index_from_newest)
-    updated = list(reversed(reversed_entries))
+    rev.pop(index_from_newest)
+    updated = list(reversed(rev))
     save_archived_messages(updated)
     return updated
 
 
 def restore_archived_message(index_from_newest: int) -> tuple[dict | None, list[dict]]:
-    """Pops one archived recall entry (0 = newest preview) and returns (history_msg, remaining_archive)."""
     entries = load_archived_messages()
     if not entries:
         return None, []
-    reversed_entries = list(reversed(entries))
-    if not (0 <= index_from_newest < len(reversed_entries)):
+    rev = list(reversed(entries))
+    if not (0 <= index_from_newest < len(rev)):
         return None, entries
-    picked = reversed_entries.pop(index_from_newest)
-    remaining = list(reversed(reversed_entries))
+    picked = rev.pop(index_from_newest)
+    remaining = list(reversed(rev))
     save_archived_messages(remaining)
     restored_msg = {
         "role": str(picked.get("role", "user")),

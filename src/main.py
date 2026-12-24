@@ -26,6 +26,7 @@ from persona import (
     STARTER_GREETING,
     apply_reply_lens,
     build_followup_suggestions,
+    build_scene_caption_preset,
     current_date_iso,
     current_timestamp,
     detect_image_request,
@@ -64,6 +65,7 @@ from storage import (
     mark_draft_attempt,
     new_voice_note_path,
     peek_next_ready_draft,
+    prune_orphaned_scene_images,
     repair_mojibake,
     reset_session,
     restore_archived_message,
@@ -285,6 +287,7 @@ def main(page: ft.Page):
     user_is_scrolled_up = {"flag": False}
 
     telemetry_hud = StreamTelemetryHUD()
+    prune_orphaned_scene_images(keep_latest=12)
 
     clipboard_service = None
     try:
@@ -1891,8 +1894,8 @@ def main(page: ft.Page):
                     content=ft.Image(
                         src=valid_imgs[0],
                         width=250,
-                        height=210,
-                        fit=ft.BoxFit.COVER,
+                        height=175,
+                        fit=ft.BoxFit.CONTAIN,
                     ),
                 )
             )
@@ -2780,7 +2783,11 @@ def main(page: ft.Page):
                 if img_path and os.path.exists(img_path):
                     reply_ts = current_timestamp()
                     reply_date = current_date_iso()
-                    caption = f"Ye le bhai — {meta}"
+                    caption = build_scene_caption_preset(
+                        raw_prompt,
+                        meta,
+                        active_lens_state["key"],
+                    )
                     chat_history.append(
                         {
                             "role": "model",
@@ -2791,6 +2798,7 @@ def main(page: ft.Page):
                     )
                     reply_idx = len(chat_history) - 1
                     save_history(sanitize_history_entries(chat_history))
+                    prune_orphaned_scene_images(keep_latest=12)
 
                     if hero_intro_card in chat_list.controls:
                         chat_list.controls.remove(hero_intro_card)

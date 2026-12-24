@@ -1,8 +1,10 @@
 # === MEDIA SECTION 1: CONSTANTS & SIZE/TYPE GUARDRAILS ===
 import base64
 import io
+import math
 import mimetypes
 import os
+import random
 import time
 
 import requests
@@ -10,25 +12,14 @@ import requests
 from persona import infer_mood_palette, tokenize_relevance
 
 SUPPORTED_DOC_EXTENSIONS = [
-    "pdf",
-    "txt",
-    "md",
-    "csv",
-    "json",
-    "py",
-    "log",
-    "yaml",
-    "yml",
-    "xml",
-    "docx",
+    "pdf", "txt", "md", "csv", "json", "py", "log", "yaml", "yml", "xml", "docx",
 ]
-
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 SUPPORTED_AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".ogg"}
 
-MAX_IMAGE_BYTES = 12 * 1024 * 1024   # 12 MB raw before resize
-MAX_DOC_BYTES = 8 * 1024 * 1024      # 8 MB
-MAX_AUDIO_BYTES = 10 * 1024 * 1024   # 10 MB
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_DOC_BYTES = 8 * 1024 * 1024
+MAX_AUDIO_BYTES = 10 * 1024 * 1024
 
 MAX_CONTEXT_MESSAGES = 12
 MAX_CONTEXT_CHARS = 14000
@@ -47,20 +38,16 @@ def format_file_size(path: str | None) -> str:
 
 
 def validate_attachment_guardrails(path: str, kind: str) -> tuple[bool, str | None]:
-    """Checks file existence, type/extension, and size limits before encoding."""
     if not path or not os.path.exists(path):
         return False, "File path exist nahi karta bhai."
-
     name = os.path.basename(path)
     ext = os.path.splitext(name.lower())[1]
     try:
         size = os.path.getsize(path)
     except OSError as ex:
         return False, f"`{name}` ka size check nahi ho paya: {ex}"
-
     if size <= 0:
         return False, f"`{name}` empty file hai (0 bytes)."
-
     if kind == "image":
         if ext and ext not in SUPPORTED_IMAGE_EXTS:
             return False, f"`{name}` unsupported image format hai ({ext})."
@@ -77,7 +64,6 @@ def validate_attachment_guardrails(path: str, kind: str) -> tuple[bool, str | No
             return False, f"`{name}` unsupported audio format hai ({ext})."
         if size > MAX_AUDIO_BYTES:
             return False, f"`{name}` ({format_file_size(path)}) 10 MB voice note limit se badi hai."
-
     return True, None
 
 
@@ -86,10 +72,8 @@ def encode_image_file(path: str, max_dim: int = 1280) -> tuple[str, str]:
     ok, err = validate_attachment_guardrails(path, "image")
     if not ok:
         raise ValueError(err or "Invalid image attachment")
-
     mime_type, _ = mimetypes.guess_type(path)
     mime_type = mime_type or "image/jpeg"
-
     try:
         from PIL import Image  # type: ignore
 
@@ -118,19 +102,14 @@ def encode_audio_file(path: str) -> tuple[str, str]:
     ok, err = validate_attachment_guardrails(path, "audio")
     if not ok:
         raise ValueError(err or "Invalid audio attachment")
-
     mime_type, _ = mimetypes.guess_type(path)
     if not mime_type:
         ext = os.path.splitext(path.lower())[1]
         mime_map = {
-            ".wav": "audio/wav",
-            ".mp3": "audio/mp3",
-            ".m4a": "audio/mp4",
-            ".aac": "audio/aac",
-            ".ogg": "audio/ogg",
+            ".wav": "audio/wav", ".mp3": "audio/mp3", ".m4a": "audio/mp4",
+            ".aac": "audio/aac", ".ogg": "audio/ogg",
         }
         mime_type = mime_map.get(ext, "audio/wav")
-
     with open(path, "rb") as fh:
         raw_bytes = fh.read()
     return mime_type, base64.b64encode(raw_bytes).decode("ascii")
@@ -140,10 +119,8 @@ def build_document_gemini_parts(path: str, max_chars: int = 12000) -> tuple[list
     ok, err = validate_attachment_guardrails(path, "doc")
     if not ok:
         return None, err or "Invalid document attachment"
-
     name = os.path.basename(path)
     ext = os.path.splitext(name.lower())[1]
-
     try:
         if ext == ".pdf":
             try:
@@ -151,16 +128,15 @@ def build_document_gemini_parts(path: str, max_chars: int = 12000) -> tuple[list
 
                 reader = PdfReader(path)
                 pages = [
-                    f"[Page {idx}]\n{(page.extract_text() or '').strip()}"
-                    for idx, page in enumerate(reader.pages[:20], start=1)
-                    if (page.extract_text() or "").strip()
+                    f"[Page {i}]\n{(p.extract_text() or '').strip()}"
+                    for i, p in enumerate(reader.pages[:20], 1)
+                    if (p.extract_text() or "").strip()
                 ]
                 extracted = "\n\n".join(pages).strip()
                 if extracted:
                     return [{"text": f"[Document: {name}]\n{extracted[:max_chars]}"}], None
             except ImportError:
                 pass
-
             with open(path, "rb") as fh:
                 b64 = base64.b64encode(fh.read()).decode("ascii")
             return [{"inline_data": {"mime_type": "application/pdf", "data": b64}}], None
@@ -192,10 +168,7 @@ def _render_procedural_landscape(
     prompt_text: str,
     palette: dict,
 ) -> tuple[str | None, str]:
-    """Draws a layered, atmospheric scene with Pillow (no flat circle/text-card look)."""
     try:
-        import math
-        import random
         from PIL import Image, ImageDraw, ImageFilter  # type: ignore
 
         w, h = 1280, 720
@@ -203,7 +176,16 @@ def _render_procedural_landscape(
         rng = random.Random(seed)
 
         lowered = (prompt_text or "").lower()
-        if "sunrise" in lowered or "morning" in lowered:
+        is_courthouse = any(k in lowered for k in ("high court", "courthouse", "court"))
+
+        if is_courthouse:
+            sky_top, sky_mid, horizon = (18, 26, 42), (48, 64, 88), (186, 168, 128)
+            sun_pos, sun_col = (int(w * 0.5), int(h * 0.36)), (242, 224, 178)
+            ridges = [
+                (0.62, (32, 42, 58), 0.004, 18),
+                (0.74, (16, 22, 32), 0.008, 10),
+            ]
+        elif any(k in lowered for k in ("sunrise", "morning", "sunset", "golden")):
             sky_top, sky_mid, horizon = (24, 38, 78), (214, 112, 76), (253, 206, 128)
             sun_pos, sun_col = (int(w * 0.68), int(h * 0.46)), (255, 238, 196)
             ridges = [
@@ -275,12 +257,23 @@ def _render_procedural_landscape(
             img = Image.alpha_composite(img.convert("RGBA"), mist).convert("RGB")
             draw = ImageDraw.Draw(img)
 
+        if is_courthouse:
+            base_y = int(h * 0.68)
+            draw.rectangle([w // 2 - 220, base_y - 18, w // 2 + 220, base_y + 90], fill=(15, 20, 30))
+            draw.polygon(
+                [(w // 2 - 245, base_y - 18), (w // 2, base_y - 68), (w // 2 + 245, base_y - 18)],
+                fill=(15, 20, 30),
+            )
+            for cx in range(w // 2 - 190, w // 2 + 195, 48):
+                draw.rectangle([cx, base_y - 14, cx + 14, base_y + 86], fill=(26, 34, 48))
+
         grain = Image.effect_noise((w, h), 18).convert("L")
         grain_rgba = Image.merge("RGBA", (grain, grain, grain, grain.point(lambda p: int(p * 0.08))))
         img = Image.alpha_composite(img.convert("RGBA"), grain_rgba).convert("RGB")
 
         img.save(out_path, format="PNG", optimize=True)
-        return out_path, f"Mood: {palette['mood']} (Atmospheric Scene)"
+        mood_label = "courtroom-dusk" if is_courthouse else palette["mood"]
+        return out_path, f"Mood: {mood_label} (Atmospheric Scene)"
     except Exception as ex:
         return None, f"Scene generate nahi ho paya: {ex}"
 
@@ -292,7 +285,6 @@ def generate_mood_scene_image(
     lens_key: str = "Normal",
     cid_mode: bool = False,
 ) -> tuple[str | None, str]:
-    """Generates a realistic scene via Imagen if available, optional HF fallback, or layered Pillow art."""
     palette = infer_mood_palette(prompt_text, lens_key=lens_key, cid_mode=cid_mode)
     full_prompt = (
         f"photorealistic {prompt_text.strip()}, {palette['style_hint']}, "
@@ -348,6 +340,7 @@ def generate_mood_scene_image(
 
     return _render_procedural_landscape(out_path, prompt_text, palette)
 
+
 # === MEDIA SECTION 3: SMART CONTEXT BUDGETING ===
 def estimate_message_weight(msg: dict, media_weight: int = INLINE_MEDIA_WEIGHT_CHARS) -> int:
     weight = 0
@@ -368,14 +361,11 @@ def build_smart_context(
     max_chars: int = MAX_CONTEXT_CHARS,
     media_weight: int = INLINE_MEDIA_WEIGHT_CHARS,
 ) -> list[dict]:
-    """Selects recent turns within a character budget while pulling up to 3 keyword-relevant older turns."""
     if not history:
         return []
-
     q_tokens = tokenize_relevance(current_query)
     recent_slice = history[-max_messages:]
     older_slice = history[:-max_messages] if len(history) > max_messages else []
-
     picked_older: list[dict] = []
     if q_tokens and older_slice:
         scored_older: list[tuple[int, int, dict]] = []
@@ -392,17 +382,14 @@ def build_smart_context(
         chosen = [item[2] for item in scored_older[:3]]
         chosen.sort(key=lambda m: history.index(m) if m in history else 0)
         picked_older = chosen
-
     candidates = [*picked_older, *recent_slice]
     selected_rev: list[dict] = []
     used_chars = 0
-
     for msg in reversed(candidates):
         w = estimate_message_weight(msg, media_weight=media_weight)
         if selected_rev and (used_chars + w) > max_chars:
             break
         selected_rev.append({"role": msg.get("role", "user"), "parts": list(msg.get("parts", []))})
         used_chars += w
-
     selected_rev.reverse()
     return selected_rev
