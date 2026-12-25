@@ -320,6 +320,52 @@ def mark_draft_attempt(drafts: list[dict], idx: int, now_epoch: float | None = N
 
 
 # === STORAGE SECTION 4: BACKUP, TRANSCRIPT EXPORT, STATS & MEDIA FILES ===
+def audit_memory_vault(
+    memories: list[str],
+    similarity_threshold: float = 0.72,
+) -> dict[str, list]:
+    """Scans saved memories for near-duplicates and very short/low-signal notes."""
+    short_indices: list[int] = []
+    duplicate_pairs: list[tuple[int, int, str, str]] = []
+    tokenized = [tokenize_relevance(m) for m in memories]
+
+    for i, raw in enumerate(memories):
+        stripped = (raw or "").strip()
+        if len(stripped) < 12 or len(tokenized[i]) <= 1:
+            short_indices.append(i)
+
+    for i in range(len(memories)):
+        toks_a = tokenized[i]
+        if not toks_a:
+            continue
+        for j in range(i + 1, len(memories)):
+            toks_b = tokenized[j]
+            if not toks_b:
+                continue
+            overlap = len(toks_a & toks_b)
+            union = len(toks_a | toks_b)
+            if union and (overlap / union) >= similarity_threshold:
+                duplicate_pairs.append((i, j, memories[i], memories[j]))
+
+    return {
+        "short_indices": short_indices,
+        "duplicate_pairs": duplicate_pairs,
+    }
+
+
+def prune_duplicate_memories(
+    memories: list[str],
+    similarity_threshold: float = 0.72,
+) -> tuple[list[str], int]:
+    """Removes near-duplicate memory entries while keeping the first occurrence."""
+    report = audit_memory_vault(memories, similarity_threshold=similarity_threshold)
+    drop_indices = {j for _, j, _, _ in report["duplicate_pairs"]}
+    if not drop_indices:
+        return list(memories), 0
+    kept = [m for i, m in enumerate(memories) if i not in drop_indices]
+    return kept, len(drop_indices)
+
+
 def export_backup_json(memories: list[str], history: list) -> str:
     payload = {
         "version": BACKUP_SCHEMA_VERSION,

@@ -40,6 +40,7 @@ from persona import (
 )
 from storage import (
     archive_deleted_messages,
+    audit_memory_vault,
     cleanup_voice_recordings,
     compute_session_stats,
     detect_memory_suggestion,
@@ -65,6 +66,7 @@ from storage import (
     mark_draft_attempt,
     new_voice_note_path,
     peek_next_ready_draft,
+    prune_duplicate_memories,
     prune_orphaned_scene_images,
     repair_mojibake,
     reset_session,
@@ -888,6 +890,31 @@ def main(page: ft.Page):
             new_memory_input.value = ""
             add_memory_note(val, check_conflict=True)
 
+    def run_memory_audit_action(e=None):
+        report = audit_memory_vault(memories)
+        dup_count = len(report["duplicate_pairs"])
+        short_count = len(report["short_indices"])
+        if dup_count == 0 and short_count == 0:
+            show_snack("Memory Vault clean hai bhai—no duplicates found ✅", duration=1800)
+            return
+        msg_parts = []
+        if dup_count:
+            msg_parts.append(f"{dup_count} near-duplicate pair(s)")
+        if short_count:
+            msg_parts.append(f"{short_count} very short note(s)")
+        show_snack("Audit: " + " • ".join(msg_parts) + " found.", duration=2800)
+
+    def prune_duplicate_memories_action(e=None):
+        pruned, removed_count = prune_duplicate_memories(memories)
+        if removed_count == 0:
+            show_snack("Koi near-duplicate memory nahi mili bhai ✅", duration=1600)
+            return
+        memories[:] = pruned
+        save_memories(memories)
+        refresh_memory_list()
+        show_snack(f"Pruned {removed_count} duplicate memory(ies) 🧹", duration=2000)
+        page.update()
+
     backup_json_field = ft.TextField(
         label="Backup JSON (Copy or Paste to Restore)",
         multiline=True,
@@ -982,6 +1009,8 @@ def main(page: ft.Page):
             ),
         ),
         actions=[
+            ft.TextButton("Audit", on_click=run_memory_audit_action),
+            ft.TextButton("Dedup", on_click=prune_duplicate_memories_action),
             ft.TextButton("Recall Archive", on_click=open_archive_inspector_dialog),
             ft.TextButton("Backup / Restore", on_click=open_backup_dialog),
             ft.TextButton("Done", on_click=close_memory_dialog),
