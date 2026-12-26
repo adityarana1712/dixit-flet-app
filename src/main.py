@@ -2432,6 +2432,46 @@ def main(page: ft.Page):
         ),
     )
 
+    def build_appbar_overflow_menu(
+        on_select_mode,
+        on_export,
+        on_api_key,
+        on_clear_chat,
+    ) -> ft.PopupMenuButton:
+        """Groups secondary AppBar actions into a single overflow menu for mobile headroom."""
+        divider_item = (
+            ft.PopupMenuDivider()
+            if hasattr(ft, "PopupMenuDivider")
+            else ft.PopupMenuItem(content=ft.Divider(height=1), enabled=False)
+        )
+        return ft.PopupMenuButton(
+            icon=ft.Icons.MORE_VERT_ROUNDED,
+            tooltip="More options",
+            items=[
+                ft.PopupMenuItem(
+                    text="Select Messages",
+                    icon=ft.Icons.CHECK_BOX_OUTLINED,
+                    on_click=on_select_mode,
+                ),
+                ft.PopupMenuItem(
+                    text="Snapshot & Export",
+                    icon=ft.Icons.DOWNLOAD_ROUNDED,
+                    on_click=on_export,
+                ),
+                ft.PopupMenuItem(
+                    text="Set Gemini API Key",
+                    icon=ft.Icons.KEY_ROUNDED,
+                    on_click=on_api_key,
+                ),
+                divider_item,
+                ft.PopupMenuItem(
+                    text="Clear Chat",
+                    icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
+                    on_click=on_clear_chat,
+                ),
+            ],
+        )
+
     page.appbar = ft.AppBar(
         leading=ft.Container(
             padding=ft.Padding(left=10, top=6, bottom=6),
@@ -2462,7 +2502,6 @@ def main(page: ft.Page):
         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
         actions=[
             delete_selected_btn,
-            select_mode_btn,
             quiet_mode_btn,
             ft.IconButton(
                 icon=ft.Icons.SEARCH_ROUNDED,
@@ -2474,20 +2513,11 @@ def main(page: ft.Page):
                 tooltip="Dikshu Memory Vault",
                 on_click=open_memory_dialog,
             ),
-            ft.IconButton(
-                icon=ft.Icons.DOWNLOAD_ROUNDED,
-                tooltip="Session Snapshot & Export",
-                on_click=open_transcript_dialog,
-            ),
-            ft.IconButton(
-                icon=ft.Icons.KEY_ROUNDED,
-                tooltip="Set Gemini API Key",
-                on_click=open_key_dialog,
-            ),
-            ft.IconButton(
-                icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
-                tooltip="Clear Chat",
-                on_click=clear_chat,
+            build_appbar_overflow_menu(
+                on_select_mode=toggle_selection_mode,
+                on_export=open_transcript_dialog,
+                on_api_key=open_key_dialog,
+                on_clear_chat=clear_chat,
             ),
         ],
     )
