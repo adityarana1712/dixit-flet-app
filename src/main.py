@@ -2439,39 +2439,37 @@ def main(page: ft.Page):
         on_clear_chat,
     ) -> ft.PopupMenuButton:
         """Groups secondary AppBar actions into a single overflow menu for mobile headroom."""
-        divider_item = (
-            ft.PopupMenuDivider()
-            if hasattr(ft, "PopupMenuDivider")
-            else ft.PopupMenuItem(content=ft.Divider(height=1), enabled=False)
+        def _item(label: str, icon, handler, is_danger: bool = False) -> ft.PopupMenuItem:
+            fg = ft.Colors.ERROR if is_danger else ft.Colors.ON_SURFACE
+            return ft.PopupMenuItem(
+                content=ft.Row(
+                    spacing=10,
+                    tight=True,
+                    controls=[
+                        ft.Icon(icon=icon, size=18, color=fg),
+                        ft.Text(label, size=13.5, color=fg),
+                    ],
+                ),
+                on_click=handler,
+            )
+
+        menu_items: list = [
+            _item("Select Messages", ft.Icons.CHECK_BOX_OUTLINED, on_select_mode),
+            _item("Snapshot & Export", ft.Icons.DOWNLOAD_ROUNDED, on_export),
+            _item("Set Gemini API Key", ft.Icons.KEY_ROUNDED, on_api_key),
+        ]
+        if hasattr(ft, "PopupMenuDivider"):
+            menu_items.append(ft.PopupMenuDivider())
+        menu_items.append(
+            _item("Clear Chat", ft.Icons.DELETE_OUTLINE_ROUNDED, on_clear_chat, is_danger=True)
         )
         return ft.PopupMenuButton(
             icon=ft.Icons.MORE_VERT_ROUNDED,
             tooltip="More options",
-            items=[
-                ft.PopupMenuItem(
-                    text="Select Messages",
-                    icon=ft.Icons.CHECK_BOX_OUTLINED,
-                    on_click=on_select_mode,
-                ),
-                ft.PopupMenuItem(
-                    text="Snapshot & Export",
-                    icon=ft.Icons.DOWNLOAD_ROUNDED,
-                    on_click=on_export,
-                ),
-                ft.PopupMenuItem(
-                    text="Set Gemini API Key",
-                    icon=ft.Icons.KEY_ROUNDED,
-                    on_click=on_api_key,
-                ),
-                divider_item,
-                ft.PopupMenuItem(
-                    text="Clear Chat",
-                    icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
-                    on_click=on_clear_chat,
-                ),
-            ],
+            items=menu_items,
         )
 
+    
     page.appbar = ft.AppBar(
         leading=ft.Container(
             padding=ft.Padding(left=10, top=6, bottom=6),
