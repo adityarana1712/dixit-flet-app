@@ -1,3 +1,4 @@
+# main.py
 # === MAIN SECTION 1: IMPORTS, TELEMETRY HUD & UI HELPERS ===
 import asyncio
 import json
@@ -68,6 +69,7 @@ from storage import (
     peek_next_ready_draft,
     prune_duplicate_memories,
     prune_orphaned_scene_images,
+    prune_short_memories,
     repair_mojibake,
     reset_session,
     restore_archived_message,
@@ -663,7 +665,7 @@ def main(page: ft.Page):
         archive_inspector_dialog.open = True
         page.update()
 
-    # --- Memory Vault + Tags + Conflict/Dedup + Search + Edit + Backup/Restore ---
+    # --- Memory Vault + Tags + Conflict/Dedup/Trim + Search + Edit + Backup/Restore ---
     memory_search_input = ft.TextField(
         hint_text="Search memories or [tag]...",
         prefix_icon=ft.Icons.SEARCH_ROUNDED,
@@ -895,7 +897,7 @@ def main(page: ft.Page):
         dup_count = len(report["duplicate_pairs"])
         short_count = len(report["short_indices"])
         if dup_count == 0 and short_count == 0:
-            show_snack("Memory Vault clean hai bhai—no duplicates found ✅", duration=1800)
+            show_snack("Memory Vault clean hai bhai - no duplicates found ✅", duration=1800)
             return
         msg_parts = []
         if dup_count:
@@ -913,6 +915,17 @@ def main(page: ft.Page):
         save_memories(memories)
         refresh_memory_list()
         show_snack(f"Pruned {removed_count} duplicate memory(ies) 🧹", duration=2000)
+        page.update()
+
+    def prune_short_memories_action(e=None):
+        pruned, removed_count = prune_short_memories(memories)
+        if removed_count == 0:
+            show_snack("Koi low-signal short memory nahi mili bhai ✅", duration=1600)
+            return
+        memories[:] = pruned
+        save_memories(memories)
+        refresh_memory_list()
+        show_snack(f"Trimmed {removed_count} short memory(ies) ✂️", duration=2000)
         page.update()
 
     backup_json_field = ft.TextField(
@@ -1011,6 +1024,7 @@ def main(page: ft.Page):
         actions=[
             ft.TextButton("Audit", on_click=run_memory_audit_action),
             ft.TextButton("Dedup", on_click=prune_duplicate_memories_action),
+            ft.TextButton("Trim Short", on_click=prune_short_memories_action),
             ft.TextButton("Recall Archive", on_click=open_archive_inspector_dialog),
             ft.TextButton("Backup / Restore", on_click=open_backup_dialog),
             ft.TextButton("Done", on_click=close_memory_dialog),

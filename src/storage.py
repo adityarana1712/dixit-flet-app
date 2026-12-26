@@ -1,3 +1,4 @@
+# storage.py
 # === STORAGE SECTION 1: ATOMIC JSON WRITES & HTTP SESSION ===
 import json
 import os
@@ -364,6 +365,24 @@ def prune_duplicate_memories(
         return list(memories), 0
     kept = [m for i, m in enumerate(memories) if i not in drop_indices]
     return kept, len(drop_indices)
+
+
+def prune_short_memories(
+    memories: list[str],
+    similarity_threshold: float = 0.72,
+    min_chars: int = 12,
+) -> tuple[list[str], int]:
+    """Removes short/low-signal memory entries flagged by audit_memory_vault()."""
+    report = audit_memory_vault(memories, similarity_threshold=similarity_threshold)
+    short_indices = {
+        idx
+        for idx in report.get("short_indices", [])
+        if 0 <= idx < len(memories) and len((memories[idx] or "").strip()) < min_chars
+    }
+    if not short_indices:
+        return list(memories), 0
+    kept = [m for i, m in enumerate(memories) if i not in short_indices]
+    return kept, len(short_indices)
 
 
 def export_backup_json(memories: list[str], history: list) -> str:

@@ -1,9 +1,10 @@
+﻿# persona.py
 # === PERSONA SECTION 1: CONSTANTS, LENSES & PER-LENS TUNING ===
 import random
 import re
 from datetime import date, datetime
 
-APP_VERSION = "20.1.1"
+APP_VERSION = "20.1.2"
 BACKUP_SCHEMA_VERSION = 21
 
 BIRTH_DATE = date(1999, 2, 25)
@@ -122,7 +123,7 @@ def build_scene_caption_preset(prompt_text: str, meta: str, lens_key: str = "Nor
     if len(clean_prompt) > 72:
         clean_prompt = clean_prompt[:69].rstrip() + "..."
     lens_tag = f" [{lens_key}]" if lens_key and lens_key != "Normal" else ""
-    return f"Ye le bhai  -  {meta}{lens_tag}  -  \"{clean_prompt}\""
+    return f"Ye le bhai - {meta}{lens_tag} - \"{clean_prompt}\""
 
 
 # === PERSONA SECTION 2: TIME, AGE, STARTERS, FOLLOW-UPS & RANDOM CHECK-INS ===
@@ -191,7 +192,7 @@ def get_ambient_status(now: datetime | None = None) -> str:
     if 11 <= hour < 17:
         return "Chai pe charcha mode"
     if 17 <= hour < 22:
-        return "Evening adda  -  Online"
+        return "Evening adda - Online"
     return "Late-night overthinking patrol"
 
 
@@ -233,7 +234,7 @@ def build_followup_suggestions(last_reply: str, lens_key: str = "Normal") -> lis
         suggestions.append(("CID Dossier check", "Ab is poori baat ka CID mode mein Pehli Nazar, Barikiyaan aur Final Verdict de!"))
     else:
         suggestions.append(("Short TL;DR", "Iska 3 bullet point mein crisp TL;DR nikaal de bhai."))
-    suggestions.append(("Friendly roast", "Is pe ek halka-phulka dostana roast maar de bhai"))
+    suggestions.append(("Friendly roast", "Is pe ek halka-phulka dostana roast maar de bhai."))
     return suggestions[:3]
 
 
