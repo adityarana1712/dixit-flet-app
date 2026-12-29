@@ -320,6 +320,35 @@ def mark_draft_attempt(drafts: list[dict], idx: int, now_epoch: float | None = N
     return drafts
 
 
+def summarize_draft_queue(
+    drafts: list[dict],
+    min_retry_gap_seconds: float = 15.0,
+    now_epoch: float | None = None,
+) -> dict[str, int]:
+    """Summarizes queued offline drafts and how many have cleared retry backoff."""
+    now = time.time() if now_epoch is None else float(now_epoch)
+    gap = max(0.0, float(min_retry_gap_seconds))
+    total = 0
+    ready_count = 0
+    max_attempts = 0
+    for item in drafts or []:
+        if not isinstance(item, dict) or not str(item.get("text", "")).strip():
+            continue
+        total += 1
+        attempts = int(item.get("attempts", 0) or 0)
+        if attempts > max_attempts:
+            max_attempts = attempts
+        last_ts = float(item.get("last_attempt_ts", 0.0) or 0.0)
+        if (now - last_ts) >= gap:
+            ready_count += 1
+    return {
+        "total": total,
+        "ready": ready_count,
+        "waiting": max(0, total - ready_count),
+        "max_attempts": max_attempts,
+    }
+
+
 # === STORAGE SECTION 4: BACKUP, TRANSCRIPT EXPORT, STATS & MEDIA FILES ===
 def audit_memory_vault(
     memories: list[str],
@@ -383,6 +412,43 @@ def prune_short_memories(
         return list(memories), 0
     kept = [m for i, m in enumerate(memories) if i not in short_indices]
     return kept, len(short_indices)
+
+
+def build_memory_vault_digest(
+    memories: list[str],
+    max_memories: int = MAX_MEMORIES,
+    similarity_threshold: float = 0.72,
+    min_chars: int = 12,
+) -> dict:
+    """Returns a compact health summary for the Memory Vault UI and diagnostics."""
+    report = audit_memory_vault(memories, similarity_threshold=similarity_threshold)
+    total = len(memories)
+    dup_count = len(report.get("duplicate_pairs", []))
+    short_count = sum(
+        1
+        for idx in report.get("short_indices", [])
+        if 0 <= idx < total and len((memories[idx] or "").strip()) < min_chars
+    )
+    capacity_pct = round((total / max_memories) * 100) if max_memories > 0 else 0
+
+    if total == 0:
+        health = "empty"
+    elif dup_count == 0 and short_count == 0 and capacity_pct < 85:
+        health = "healthy"
+    elif dup_count + short_count >= 3 or capacity_pct >= 95:
+        health = "needs_trim"
+    else:
+        health = "review"
+
+    summary = f"{total}/{max_memories} ({capacity_pct}%) • {dup_count} dup • {short_count} short"
+    return {
+        "total": total,
+        "capacity_pct": capacity_pct,
+        "duplicate_pairs": dup_count,
+        "short_notes": short_count,
+        "health": health,
+        "summary": summary,
+    }
 
 
 def export_backup_json(memories: list[str], history: list) -> str:

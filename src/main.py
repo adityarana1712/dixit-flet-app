@@ -42,6 +42,7 @@ from persona import (
 from storage import (
     archive_deleted_messages,
     audit_memory_vault,
+    build_memory_vault_digest,
     cleanup_voice_recordings,
     compute_session_stats,
     detect_memory_suggestion,
@@ -84,10 +85,25 @@ from storage import (
     save_starred_indices,
     save_transcript_markdown_file,
     snooze_checkins_for,
+    summarize_draft_queue,
 )
 
+# Modern Obsidian & Cyan palette tokens
+BG_CANVAS = "#0B1120"
+BG_CHROME = "#0F172A"
+BG_SURFACE = "#162033"
+BG_SURFACE_ALT = "#1E293B"
+BORDER_SUBTLE = "#243247"
+ACCENT_CYAN = "#38BDF8"
+ACCENT_BLUE = "#2563EB"
+ACCENT_AMBER = "#F59E0B"
+ACCENT_GREEN = "#34D399"
+ACCENT_RED = "#F87171"
+TEXT_PRIMARY = "#F1F5F9"
+TEXT_MUTED = "#94A3B8"
+
 MAX_ATTACHMENTS = 15
-MAX_BUBBLE_WIDTH = 310
+MAX_BUBBLE_WIDTH = 315
 ACTIVE_CHECKIN_MIN_SECONDS = 20 * 60
 ACTIVE_CHECKIN_MAX_SECONDS = 60 * 60
 AUTO_CHECKIN_COOLDOWN_SECONDS = 4 * 3600
@@ -138,20 +154,20 @@ class StreamTelemetryHUD:
             "",
             size=10.5,
             weight=ft.FontWeight.W_500,
-            color=ft.Colors.ON_SURFACE_VARIANT,
+            color=TEXT_MUTED,
         )
         self.container = ft.Container(
             visible=False,
             padding=ft.Padding(left=10, right=10, top=4, bottom=4),
             border_radius=12,
-            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
-            border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)),
+            bgcolor=BG_SURFACE,
+            border=ft.Border.all(1, BORDER_SUBTLE),
             content=ft.Row(
                 spacing=6,
                 tight=True,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 controls=[
-                    ft.Icon(ft.Icons.BOLT_ROUNDED, size=13, color=ft.Colors.AMBER),
+                    ft.Icon(ft.Icons.BOLT_ROUNDED, size=13, color=ACCENT_CYAN),
                     self.badge_text,
                 ],
             ),
@@ -183,16 +199,16 @@ class StreamTelemetryHUD:
 
 
 def make_bubble_radius(is_user: bool):
-    top_left = 18 if is_user else 5
-    top_right = 5 if is_user else 18
+    top_left = 20 if is_user else 6
+    top_right = 6 if is_user else 20
     try:
-        return ft.BorderRadius(top_left, top_right, 18, 18)
+        return ft.BorderRadius(top_left, top_right, 20, 20)
     except TypeError:
         return ft.BorderRadius(
             top_left=top_left,
             top_right=top_right,
-            bottom_left=18,
-            bottom_right=18,
+            bottom_left=20,
+            bottom_right=20,
         )
 
 
@@ -201,13 +217,13 @@ def make_user_bubble_gradient():
         return ft.LinearGradient(
             begin=ft.Alignment(-1.0, -1.0),
             end=ft.Alignment(1.0, 1.0),
-            colors=["#1565C0", "#0B57D0", "#1E88E5"],
+            colors=["#0284C7", "#2563EB"],
         )
     except Exception:
         return None
 
 
-def make_rich_or_plain_text(content: str, color, size: float = 15.0, selectable: bool = True):
+def make_rich_or_plain_text(content: str, color, size: float = 14.5, selectable: bool = True):
     has_markdown_syntax = any(
         token in content for token in ("**", "##", "- ", "* ", "`")
     )
@@ -246,7 +262,8 @@ def speak_text_async(text: str):
 # === MAIN SECTION 2: APP STATE, DIALOGS, MEMORY CONFLICT & DRAFT QUEUE ===
 def main(page: ft.Page):
     page.title = "Dixit"
-    page.theme_mode = ft.ThemeMode.SYSTEM
+    page.theme_mode = ft.ThemeMode.DARK
+    page.bgcolor = BG_CANVAS
     page.padding = 0
 
     chat_history = sanitize_history_entries(load_history())
@@ -304,7 +321,11 @@ def main(page: ft.Page):
     user_gradient = make_user_bubble_gradient()
 
     def show_snack(msg: str, duration: int = 1800):
-        snack = ft.SnackBar(content=ft.Text(msg), duration=duration)
+        snack = ft.SnackBar(
+            bgcolor=BG_SURFACE_ALT,
+            content=ft.Text(msg, color=TEXT_PRIMARY, size=13),
+            duration=duration,
+        )
         page.overlay.append(snack)
         snack.open = True
         page.update()
@@ -363,7 +384,7 @@ def main(page: ft.Page):
     status_text = ft.Text(
         get_ambient_status(),
         size=11.5,
-        color=ft.Colors.ON_SURFACE_VARIANT,
+        color=TEXT_MUTED,
         max_lines=1,
         overflow=ft.TextOverflow.ELLIPSIS,
     )
@@ -371,19 +392,20 @@ def main(page: ft.Page):
         width=9,
         height=9,
         border_radius=5,
-        bgcolor=ft.Colors.GREEN_400,
+        bgcolor=ACCENT_GREEN,
+        border=ft.Border.all(1.5, BG_CHROME),
     )
     cid_badge = ft.Container(
         visible=False,
         padding=ft.Padding(left=7, right=7, top=2, bottom=2),
         border_radius=10,
-        bgcolor=ft.Colors.with_opacity(0.2, ft.Colors.AMBER),
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.5, ft.Colors.AMBER)),
+        bgcolor=ft.Colors.with_opacity(0.18, ACCENT_AMBER),
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.55, ACCENT_AMBER)),
         content=ft.Text(
             "CID",
-            size=10,
+            size=9.5,
             weight=ft.FontWeight.BOLD,
-            color=ft.Colors.AMBER,
+            color=ACCENT_AMBER,
         ),
     )
 
@@ -407,20 +429,18 @@ def main(page: ft.Page):
             status_text.value = get_ambient_status()
 
         if recording_state["active"]:
-            presence_dot.bgcolor = ft.Colors.RED_400
+            presence_dot.bgcolor = ACCENT_RED
         elif quiet_mode_state["enabled"] or is_checkins_snoozed():
-            presence_dot.bgcolor = ft.Colors.BLUE_GREY_400
+            presence_dot.bgcolor = TEXT_MUTED
         elif is_cid:
-            presence_dot.bgcolor = ft.Colors.AMBER
+            presence_dot.bgcolor = ACCENT_AMBER
         else:
-            presence_dot.bgcolor = ft.Colors.GREEN_400
+            presence_dot.bgcolor = ACCENT_GREEN
 
     def sync_selection_actions():
         has_sel = bool(selection_state["indices"])
         delete_selected_btn.visible = selection_state["active"] and has_sel
-        select_mode_btn.icon_color = (
-            ft.Colors.PRIMARY if selection_state["active"] else ft.Colors.ON_SURFACE_VARIANT
-        )
+        select_mode_btn.icon_color = ACCENT_CYAN if selection_state["active"] else TEXT_MUTED
 
     def toggle_selection_mode(e=None):
         selection_state["active"] = not selection_state["active"]
@@ -482,14 +502,14 @@ def main(page: ft.Page):
 
     select_mode_btn = ft.IconButton(
         icon=ft.Icons.CHECK_BOX_OUTLINED,
-        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        icon_color=TEXT_MUTED,
         tooltip="Select messages to delete (keeps Dikshu recall)",
         on_click=toggle_selection_mode,
     )
     delete_selected_btn = ft.IconButton(
         visible=False,
         icon=ft.Icons.DELETE_FOREVER_ROUNDED,
-        icon_color=ft.Colors.ERROR,
+        icon_color=ACCENT_RED,
         tooltip="Delete selected (Dikshu remembers)",
         on_click=delete_selected_messages,
     )
@@ -502,9 +522,7 @@ def main(page: ft.Page):
             if quiet_mode_state["enabled"]
             else ft.Icons.NOTIFICATIONS_ACTIVE_ROUNDED
         )
-        quiet_mode_btn.icon_color = (
-            ft.Colors.AMBER if quiet_mode_state["enabled"] else ft.Colors.ON_SURFACE_VARIANT
-        )
+        quiet_mode_btn.icon_color = ACCENT_AMBER if quiet_mode_state["enabled"] else TEXT_MUTED
         sync_header_state()
         show_snack(
             "Focus Mode ON — random pings paused."
@@ -520,7 +538,7 @@ def main(page: ft.Page):
             if quiet_mode_state["enabled"]
             else ft.Icons.NOTIFICATIONS_ACTIVE_ROUNDED
         ),
-        icon_color=ft.Colors.AMBER if quiet_mode_state["enabled"] else ft.Colors.ON_SURFACE_VARIANT,
+        icon_color=ACCENT_AMBER if quiet_mode_state["enabled"] else TEXT_MUTED,
         tooltip="Toggle Focus / Quiet Mode (Pause Random Pings)",
         on_click=toggle_quiet_mode,
     )
@@ -540,6 +558,7 @@ def main(page: ft.Page):
 
     lightbox_dialog = ft.AlertDialog(
         modal=False,
+        bgcolor=BG_CHROME,
         content=ft.Container(
             width=780,
             padding=6,
@@ -571,11 +590,7 @@ def main(page: ft.Page):
         previews = list_archived_previews(limit=30)
         if not previews:
             archive_inspector_col.controls.append(
-                ft.Text(
-                    "Recall archive khali hai bhai.",
-                    size=12.5,
-                    color=ft.Colors.ON_SURFACE_VARIANT,
-                )
+                ft.Text("Recall archive khali hai bhai.", size=12.5, color=TEXT_MUTED)
             )
             return
 
@@ -608,10 +623,10 @@ def main(page: ft.Page):
 
             archive_inspector_col.controls.append(
                 ft.Container(
-                    padding=8,
+                    padding=10,
                     border_radius=12,
-                    bgcolor=ft.Colors.SURFACE_CONTAINER,
-                    border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
+                    bgcolor=BG_SURFACE,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
                     content=ft.Row(
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -621,13 +636,14 @@ def main(page: ft.Page):
                                 tight=True,
                                 expand=True,
                                 controls=[
-                                    ft.Text(header, size=10.5, color=ft.Colors.ON_SURFACE_VARIANT),
-                                    ft.Text(item.get("text", ""), size=12.5),
+                                    ft.Text(header, size=10.5, color=TEXT_MUTED),
+                                    ft.Text(item.get("text", ""), size=12.5, color=TEXT_PRIMARY),
                                 ],
                             ),
                             ft.IconButton(
                                 icon=ft.Icons.RESTORE_ROUNDED,
                                 icon_size=18,
+                                icon_color=ACCENT_CYAN,
                                 tooltip="Restore to chat",
                                 style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                                 on_click=make_restore(idx),
@@ -635,6 +651,7 @@ def main(page: ft.Page):
                             ft.IconButton(
                                 icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
                                 icon_size=18,
+                                icon_color=ACCENT_RED,
                                 tooltip="Forget this entry",
                                 style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                                 on_click=make_forget(idx),
@@ -650,7 +667,8 @@ def main(page: ft.Page):
 
     archive_inspector_dialog = ft.AlertDialog(
         modal=True,
-        title=ft.Text("Recall Archive Inspector"),
+        bgcolor=BG_CHROME,
+        title=ft.Text("Recall Archive Inspector", color=TEXT_PRIMARY, weight=ft.FontWeight.W_600),
         content=ft.Container(width=340, content=archive_inspector_col),
         actions=[
             ft.TextButton("Forget All", on_click=clear_recall_archive),
@@ -665,16 +683,25 @@ def main(page: ft.Page):
         archive_inspector_dialog.open = True
         page.update()
 
-    # --- Memory Vault + Tags + Conflict/Dedup/Trim + Search + Edit + Backup/Restore ---
+    # --- Memory Vault + Health Digest + Chip Toolbar + Search + Edit + Backup/Restore ---
+    vault_health_text = ft.Text("", size=11, color=TEXT_MUTED)
     memory_search_input = ft.TextField(
         hint_text="Search memories or [tag]...",
         prefix_icon=ft.Icons.SEARCH_ROUNDED,
         dense=True,
+        bgcolor=BG_SURFACE,
+        border_color=BORDER_SUBTLE,
+        focused_border_color=ACCENT_CYAN,
+        border_radius=12,
         on_change=lambda e: (refresh_memory_list(), page.update()),
     )
     new_memory_input = ft.TextField(
         label="Add a memory / inside joke",
         hint_text="e.g., CHSL exam on 28th",
+        bgcolor=BG_SURFACE,
+        border_color=BORDER_SUBTLE,
+        focused_border_color=ACCENT_CYAN,
+        border_radius=12,
     )
     memory_list_col = ft.Column(
         spacing=6,
@@ -683,17 +710,32 @@ def main(page: ft.Page):
         height=215,
     )
 
+    def sync_memory_vault_health() -> None:
+        digest = build_memory_vault_digest(memories, max_memories=MAX_MEMORIES)
+        health = digest["health"]
+        if health == "needs_trim":
+            vault_health_text.color = ACCENT_AMBER
+        elif health == "healthy":
+            vault_health_text.color = ACCENT_GREEN
+        else:
+            vault_health_text.color = TEXT_MUTED
+        vault_health_text.value = f"Vault: {digest['summary']} • {health}"
+
     edit_memory_index = {"idx": -1}
     edit_memory_field = ft.TextField(
         label="Edit memory",
         multiline=True,
         min_lines=2,
         max_lines=4,
+        bgcolor=BG_SURFACE,
+        border_color=BORDER_SUBTLE,
+        focused_border_color=ACCENT_CYAN,
+        border_radius=12,
     )
 
     conflict_state = {"idx": -1, "new_note": ""}
-    conflict_existing_text = ft.Text("", size=12.5, color=ft.Colors.ON_SURFACE_VARIANT)
-    conflict_incoming_text = ft.Text("", size=12.5, weight=ft.FontWeight.W_600)
+    conflict_existing_text = ft.Text("", size=12.5, color=TEXT_MUTED)
+    conflict_incoming_text = ft.Text("", size=12.5, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY)
 
     def close_conflict_dialog(e=None):
         conflict_dialog.open = False
@@ -710,6 +752,7 @@ def main(page: ft.Page):
             suggested_memory_state["note"] = None
             suggest_memory_bar.visible = False
             refresh_memory_list()
+            sync_memory_vault_health()
             show_snack("Purani memory replace kar di ✅", duration=1600)
         conflict_dialog.open = False
         conflict_state["idx"] = -1
@@ -725,6 +768,7 @@ def main(page: ft.Page):
             suggested_memory_state["note"] = None
             suggest_memory_bar.visible = False
             refresh_memory_list()
+            sync_memory_vault_health()
             show_snack("Nayi memory bhi save kar li 📌", duration=1600)
         conflict_dialog.open = False
         conflict_state["idx"] = -1
@@ -733,16 +777,17 @@ def main(page: ft.Page):
 
     conflict_dialog = ft.AlertDialog(
         modal=True,
-        title=ft.Text("Similar Memory Found"),
+        bgcolor=BG_CHROME,
+        title=ft.Text("Similar Memory Found", color=TEXT_PRIMARY, weight=ft.FontWeight.W_600),
         content=ft.Container(
             width=330,
             content=ft.Column(
                 tight=True,
                 spacing=8,
                 controls=[
-                    ft.Text("Existing:", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Text("Existing:", size=11, color=TEXT_MUTED),
                     conflict_existing_text,
-                    ft.Text("New:", size=11, color=ft.Colors.PRIMARY),
+                    ft.Text("New:", size=11, color=ACCENT_CYAN),
                     conflict_incoming_text,
                 ],
             ),
@@ -766,13 +811,15 @@ def main(page: ft.Page):
             memories[idx] = updated
             save_memories(memories)
             refresh_memory_list()
+            sync_memory_vault_health()
             show_snack("Memory update ho gayi ✏️", duration=1500)
         edit_memory_dialog.open = False
         page.update()
 
     edit_memory_dialog = ft.AlertDialog(
         modal=True,
-        title=ft.Text("Edit Memory"),
+        bgcolor=BG_CHROME,
+        title=ft.Text("Edit Memory", color=TEXT_PRIMARY, weight=ft.FontWeight.W_600),
         content=ft.Container(width=320, content=edit_memory_field),
         actions=[
             ft.TextButton("Cancel", on_click=close_edit_memory_dialog),
@@ -802,13 +849,7 @@ def main(page: ft.Page):
                 if query
                 else "Abhi koi memory save nahi hai. Kisi chat bubble par 📌 tap kar ya yahan add kar."
             )
-            memory_list_col.controls.append(
-                ft.Text(
-                    empty_msg,
-                    size=12.5,
-                    color=ft.Colors.ON_SURFACE_VARIANT,
-                )
-            )
+            memory_list_col.controls.append(ft.Text(empty_msg, size=12.5, color=TEXT_MUTED))
             return
 
         for idx, mem in filtered:
@@ -818,6 +859,7 @@ def main(page: ft.Page):
                         memories.pop(i)
                         save_memories(memories)
                         refresh_memory_list()
+                        sync_memory_vault_health()
                         page.update()
                 return _del
 
@@ -828,18 +870,19 @@ def main(page: ft.Page):
 
             memory_list_col.controls.append(
                 ft.Container(
-                    padding=8,
+                    padding=10,
                     border_radius=12,
-                    bgcolor=ft.Colors.SURFACE_CONTAINER,
-                    border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
+                    bgcolor=BG_SURFACE,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
                     content=ft.Row(
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
-                            ft.Text(mem, size=12.5, expand=True),
+                            ft.Text(mem, size=12.5, color=TEXT_PRIMARY, expand=True),
                             ft.IconButton(
                                 icon=ft.Icons.EDIT_OUTLINED,
                                 icon_size=17,
+                                icon_color=TEXT_MUTED,
                                 tooltip="Edit memory",
                                 style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                                 on_click=make_edit(idx),
@@ -847,6 +890,7 @@ def main(page: ft.Page):
                             ft.IconButton(
                                 icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
                                 icon_size=18,
+                                icon_color=ACCENT_RED,
                                 tooltip="Delete memory",
                                 style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                                 on_click=make_del(idx),
@@ -884,6 +928,7 @@ def main(page: ft.Page):
         suggested_memory_state["note"] = None
         suggest_memory_bar.visible = False
         refresh_memory_list()
+        sync_memory_vault_health()
         show_snack("Dikshu ne yaad rakh liya 📌", duration=1600)
 
     def add_memory_from_dialog(e=None):
@@ -894,6 +939,7 @@ def main(page: ft.Page):
 
     def run_memory_audit_action(e=None):
         report = audit_memory_vault(memories)
+        sync_memory_vault_health()
         dup_count = len(report["duplicate_pairs"])
         short_count = len(report["short_indices"])
         if dup_count == 0 and short_count == 0:
@@ -914,6 +960,7 @@ def main(page: ft.Page):
         memories[:] = pruned
         save_memories(memories)
         refresh_memory_list()
+        sync_memory_vault_health()
         show_snack(f"Pruned {removed_count} duplicate memory(ies) 🧹", duration=2000)
         page.update()
 
@@ -925,6 +972,7 @@ def main(page: ft.Page):
         memories[:] = pruned
         save_memories(memories)
         refresh_memory_list()
+        sync_memory_vault_health()
         show_snack(f"Trimmed {removed_count} short memory(ies) ✂️", duration=2000)
         page.update()
 
@@ -934,6 +982,9 @@ def main(page: ft.Page):
         min_lines=5,
         max_lines=8,
         text_size=11.5,
+        bgcolor=BG_SURFACE,
+        border_color=BORDER_SUBTLE,
+        border_radius=12,
     )
 
     def close_backup_dialog(e=None):
@@ -954,6 +1005,7 @@ def main(page: ft.Page):
             starred_indices.clear()
             save_starred_indices([])
             refresh_memory_list()
+            sync_memory_vault_health()
             render_saved_chat()
             backup_dialog.open = False
             show_snack("Backup restore ho gaya! ✅")
@@ -962,7 +1014,8 @@ def main(page: ft.Page):
 
     backup_dialog = ft.AlertDialog(
         modal=True,
-        title=ft.Text("Backup & Restore"),
+        bgcolor=BG_CHROME,
+        title=ft.Text("Backup & Restore", color=TEXT_PRIMARY, weight=ft.FontWeight.W_600),
         content=ft.Container(
             width=340,
             content=ft.Column(
@@ -972,7 +1025,7 @@ def main(page: ft.Page):
                     ft.Text(
                         "Copy this JSON to save your memories & chat, or paste an older backup below to restore:",
                         size=12,
-                        color=ft.Colors.ON_SURFACE_VARIANT,
+                        color=TEXT_MUTED,
                     ),
                     backup_json_field,
                 ],
@@ -995,9 +1048,45 @@ def main(page: ft.Page):
         memory_dialog.open = False
         page.update()
 
+    def _vault_chip(label: str, icon, on_click) -> ft.Container:
+        return ft.Container(
+            padding=ft.Padding(left=10, right=10, top=6, bottom=6),
+            border_radius=12,
+            bgcolor=BG_SURFACE_ALT,
+            border=ft.Border.all(1, BORDER_SUBTLE),
+            on_click=on_click,
+            content=ft.Row(
+                spacing=5,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(icon=icon, size=14, color=ACCENT_CYAN),
+                    ft.Text(label, size=11.5, weight=ft.FontWeight.W_500, color=TEXT_PRIMARY),
+                ],
+            ),
+        )
+
+    vault_toolbar_row = ft.Row(
+        spacing=6,
+        scroll=ft.ScrollMode.AUTO,
+        controls=[
+            _vault_chip("Audit", ft.Icons.FACT_CHECK_OUTLINED, run_memory_audit_action),
+            _vault_chip("Dedup", ft.Icons.CLEANING_SERVICES_OUTLINED, prune_duplicate_memories_action),
+            _vault_chip("Trim Short", ft.Icons.CONTENT_CUT_ROUNDED, prune_short_memories_action),
+        ],
+    )
+
     memory_dialog = ft.AlertDialog(
         modal=True,
-        title=ft.Text("Dikshu Memory Vault"),
+        bgcolor=BG_CHROME,
+        title=ft.Column(
+            spacing=2,
+            tight=True,
+            controls=[
+                ft.Text("Dikshu Memory Vault", color=TEXT_PRIMARY, weight=ft.FontWeight.W_600),
+                vault_health_text,
+            ],
+        ),
         content=ft.Container(
             width=340,
             content=ft.Column(
@@ -1011,20 +1100,18 @@ def main(page: ft.Page):
                             ft.Container(expand=True, content=new_memory_input),
                             ft.IconButton(
                                 icon=ft.Icons.ADD_CIRCLE_ROUNDED,
-                                icon_color=ft.Colors.PRIMARY,
+                                icon_color=ACCENT_CYAN,
                                 on_click=add_memory_from_dialog,
                             ),
                         ],
                     ),
-                    ft.Divider(height=1),
+                    vault_toolbar_row,
+                    ft.Divider(height=1, color=BORDER_SUBTLE),
                     memory_list_col,
                 ],
             ),
         ),
         actions=[
-            ft.TextButton("Audit", on_click=run_memory_audit_action),
-            ft.TextButton("Dedup", on_click=prune_duplicate_memories_action),
-            ft.TextButton("Trim Short", on_click=prune_short_memories_action),
             ft.TextButton("Recall Archive", on_click=open_archive_inspector_dialog),
             ft.TextButton("Backup / Restore", on_click=open_backup_dialog),
             ft.TextButton("Done", on_click=close_memory_dialog),
@@ -1035,6 +1122,7 @@ def main(page: ft.Page):
     def open_memory_dialog(e):
         memory_search_input.value = ""
         refresh_memory_list()
+        sync_memory_vault_health()
         memory_dialog.open = True
         page.update()
 
@@ -1043,8 +1131,8 @@ def main(page: ft.Page):
     session_snapshot_card = ft.Container(
         padding=10,
         border_radius=12,
-        bgcolor=ft.Colors.SURFACE_CONTAINER,
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)),
+        bgcolor=BG_SURFACE,
+        border=ft.Border.all(1, BORDER_SUBTLE),
         content=snapshot_row,
     )
     transcript_field = ft.TextField(
@@ -1054,6 +1142,9 @@ def main(page: ft.Page):
         max_lines=9,
         read_only=True,
         text_size=11.5,
+        bgcolor=BG_SURFACE,
+        border_color=BORDER_SUBTLE,
+        border_radius=12,
     )
 
     def close_transcript_dialog(e=None):
@@ -1075,16 +1166,14 @@ def main(page: ft.Page):
 
     transcript_dialog = ft.AlertDialog(
         modal=False,
-        title=ft.Text("Session Snapshot & Export"),
+        bgcolor=BG_CHROME,
+        title=ft.Text("Session Snapshot & Export", color=TEXT_PRIMARY, weight=ft.FontWeight.W_600),
         content=ft.Container(
             width=340,
             content=ft.Column(
                 tight=True,
                 spacing=8,
-                controls=[
-                    session_snapshot_card,
-                    transcript_field,
-                ],
+                controls=[session_snapshot_card, transcript_field],
             ),
         ),
         actions=[
@@ -1098,27 +1187,36 @@ def main(page: ft.Page):
     def open_transcript_dialog(e=None):
         stats = compute_session_stats(chat_history, memories, starred_count=len(starred_indices))
         snapshot_row.controls = [
-            ft.Text(f"You: {stats['user_messages']}", size=11, weight=ft.FontWeight.W_600),
-            ft.Text(f"Bot: {stats['bot_messages']}", size=11, weight=ft.FontWeight.W_600),
-            ft.Text(f"Mem: {stats['memory_count']}", size=11, weight=ft.FontWeight.W_600),
-            ft.Text(f"⭐ {stats['starred_count']}", size=11, weight=ft.FontWeight.W_600),
+            ft.Text(f"You: {stats['user_messages']}", size=11, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+            ft.Text(f"Bot: {stats['bot_messages']}", size=11, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+            ft.Text(f"Mem: {stats['memory_count']}", size=11, weight=ft.FontWeight.W_600, color=ACCENT_CYAN),
+            ft.Text(f"⭐ {stats['starred_count']}", size=11, weight=ft.FontWeight.W_600, color=ACCENT_AMBER),
         ]
         transcript_field.value = format_transcript_markdown(chat_history)
         transcript_dialog.open = True
         page.update()
 
     # --- Draft Queue Bar (Offline / Failed Turn Queue + Backoff Drain) ---
-    draft_queue_label = ft.Text("", size=11.5, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+    draft_queue_label = ft.Text(
+        "",
+        size=11.5,
+        color=TEXT_PRIMARY,
+        expand=True,
+        max_lines=1,
+        overflow=ft.TextOverflow.ELLIPSIS,
+    )
 
     def sync_draft_queue_bar():
         if not draft_queue:
             draft_queue_bar.visible = False
             return
+        summary = summarize_draft_queue(draft_queue, min_retry_gap_seconds=15.0)
         top_draft = draft_queue[0]
         attempts = int(top_draft.get("attempts", 0) or 0)
         att_label = f" • try {attempts}" if attempts > 0 else ""
+        ready_tag = f" • {summary['ready']} ready" if summary["ready"] else ""
         draft_queue_label.value = (
-            f"Queued ({len(draft_queue)}): \"{top_draft.get('text', '')}\" [{top_draft.get('lens_key', 'Normal')}]{att_label}"
+            f"Queued ({summary['total']}){ready_tag}: \"{top_draft.get('text', '')}\" [{top_draft.get('lens_key', 'Normal')}]{att_label}"
         )
         draft_queue_bar.visible = True
 
@@ -1152,18 +1250,19 @@ def main(page: ft.Page):
         visible=False,
         padding=ft.Padding(left=12, right=6, top=5, bottom=5),
         border_radius=12,
-        bgcolor=ft.Colors.SURFACE_CONTAINER,
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.2, ft.Colors.AMBER)),
+        bgcolor=BG_SURFACE,
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.35, ACCENT_AMBER)),
         content=ft.Row(
             spacing=6,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
-                ft.Icon(ft.Icons.SCHEDULE_SEND_ROUNDED, size=16, color=ft.Colors.AMBER),
+                ft.Icon(ft.Icons.SCHEDULE_SEND_ROUNDED, size=16, color=ACCENT_AMBER),
                 draft_queue_label,
                 ft.TextButton("Send Next", on_click=lambda e: flush_next_draft(e, respect_backoff=False)),
                 ft.IconButton(
                     icon=ft.Icons.DELETE_SWEEP_ROUNDED,
                     icon_size=16,
+                    icon_color=TEXT_MUTED,
                     tooltip="Clear queued drafts",
                     style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                     on_click=discard_queued_drafts,
@@ -1235,7 +1334,7 @@ def main(page: ft.Page):
         expand=True,
         spacing=12,
         auto_scroll=False,
-        padding=ft.Padding(left=14, right=14, top=14, bottom=36),
+        padding=ft.Padding(left=14, right=14, top=16, bottom=28),
         on_scroll=on_chat_scroll,
     )
 
@@ -1244,58 +1343,45 @@ def main(page: ft.Page):
         right=16,
         bottom=14,
         border_radius=20,
-        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.16, ft.Colors.OUTLINE)),
+        bgcolor=BG_SURFACE_ALT,
+        border=ft.Border.all(1, BORDER_SUBTLE),
         padding=8,
         on_click=scroll_to_bottom,
-        content=ft.Icon(
-            ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED,
-            size=20,
-            color=ft.Colors.ON_SURFACE,
-        ),
+        content=ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED, size=20, color=TEXT_PRIMARY),
     )
 
     hero_intro_card = ft.Container(
-        padding=14,
-        border_radius=18,
-        bgcolor=ft.Colors.with_opacity(0.75, ft.Colors.SURFACE_CONTAINER),
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)),
+        padding=18,
+        border_radius=20,
+        bgcolor=BG_SURFACE,
+        border=ft.Border.all(1, BORDER_SUBTLE),
         content=ft.Column(
             spacing=10,
             tight=True,
             controls=[
                 ft.Row(
-                    spacing=10,
+                    spacing=12,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
                         ft.Container(
-                            width=42,
-                            height=42,
-                            border_radius=21,
+                            width=46,
+                            height=46,
+                            border_radius=16,
                             gradient=user_gradient,
-                            bgcolor=ft.Colors.PRIMARY,
+                            bgcolor=ACCENT_BLUE,
                             alignment=ft.Alignment(0, 0),
-                            content=ft.Text(
-                                "D",
-                                color=ft.Colors.WHITE,
-                                weight=ft.FontWeight.BOLD,
-                                size=18,
-                            ),
+                            content=ft.Text("D", color=ft.Colors.WHITE, weight=ft.FontWeight.BOLD, size=20),
                         ),
                         ft.Column(
-                            spacing=1,
+                            spacing=2,
                             tight=True,
                             expand=True,
                             controls=[
-                                ft.Text(
-                                    "Dikshu • Cousin & CID Buddy",
-                                    weight=ft.FontWeight.W_600,
-                                    size=14,
-                                ),
+                                ft.Text("Dikshu • Cousin & CID Buddy", weight=ft.FontWeight.W_700, size=15, color=TEXT_PRIMARY),
                                 ft.Text(
                                     "Pick a reply lens or drop a photo, doc, or voice note.",
-                                    size=11.5,
-                                    color=ft.Colors.ON_SURFACE_VARIANT,
+                                    size=12,
+                                    color=TEXT_MUTED,
                                 ),
                             ],
                         ),
@@ -1319,11 +1405,7 @@ def main(page: ft.Page):
         page.update()
 
     # --- In-Chat Search + Starred Filter + Match Jump (▲ / ▼) ---
-    chat_search_count_text = ft.Text(
-        "",
-        size=11,
-        color=ft.Colors.ON_SURFACE_VARIANT,
-    )
+    chat_search_count_text = ft.Text("", size=11, color=TEXT_MUTED)
 
     async def jump_to_search_match(delta: int):
         keys = chat_search_state["match_keys"]
@@ -1343,7 +1425,7 @@ def main(page: ft.Page):
                     is_active = k == target_key
                     box.border = ft.Border.all(
                         2 if is_active else 1.5,
-                        ft.Colors.AMBER if is_active else ft.Colors.with_opacity(0.65, ft.Colors.PRIMARY),
+                        ACCENT_AMBER if is_active else ACCENT_CYAN,
                     )
         page.update()
         try:
@@ -1354,6 +1436,7 @@ def main(page: ft.Page):
     prev_match_btn = ft.IconButton(
         icon=ft.Icons.KEYBOARD_ARROW_UP_ROUNDED,
         icon_size=18,
+        icon_color=TEXT_MUTED,
         tooltip="Previous match",
         style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
         on_click=lambda e: page.run_task(jump_to_search_match, -1),
@@ -1361,6 +1444,7 @@ def main(page: ft.Page):
     next_match_btn = ft.IconButton(
         icon=ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED,
         icon_size=18,
+        icon_color=TEXT_MUTED,
         tooltip="Next match",
         style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
         on_click=lambda e: page.run_task(jump_to_search_match, 1),
@@ -1368,9 +1452,7 @@ def main(page: ft.Page):
 
     def toggle_starred_filter(e=None):
         chat_search_state["starred_only"] = not chat_search_state["starred_only"]
-        starred_filter_btn.icon_color = (
-            ft.Colors.AMBER if chat_search_state["starred_only"] else ft.Colors.ON_SURFACE_VARIANT
-        )
+        starred_filter_btn.icon_color = ACCENT_AMBER if chat_search_state["starred_only"] else TEXT_MUTED
         if not chat_search_state["open"]:
             chat_search_state["open"] = True
             chat_search_bar.visible = True
@@ -1382,7 +1464,7 @@ def main(page: ft.Page):
     starred_filter_btn = ft.IconButton(
         icon=ft.Icons.STAR_ROUNDED,
         icon_size=18,
-        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        icon_color=TEXT_MUTED,
         tooltip="Filter starred messages",
         style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
         on_click=toggle_starred_filter,
@@ -1399,6 +1481,9 @@ def main(page: ft.Page):
         hint_text="Search in chat...",
         dense=True,
         expand=True,
+        border=ft.InputBorder.NONE,
+        color=TEXT_PRIMARY,
+        hint_style=ft.TextStyle(color=TEXT_MUTED, size=13),
         on_change=on_search_query_changed,
     )
 
@@ -1408,7 +1493,7 @@ def main(page: ft.Page):
         if not chat_search_state["open"]:
             chat_search_state["query"] = ""
             chat_search_state["starred_only"] = False
-            starred_filter_btn.icon_color = ft.Colors.ON_SURFACE_VARIANT
+            starred_filter_btn.icon_color = TEXT_MUTED
             chat_search_state["match_keys"] = []
             chat_search_state["current_idx"] = -1
             chat_search_field.value = ""
@@ -1420,16 +1505,14 @@ def main(page: ft.Page):
 
     chat_search_bar = ft.Container(
         visible=False,
-        padding=ft.Padding(left=12, right=6, top=6, bottom=6),
-        bgcolor=ft.Colors.SURFACE_CONTAINER,
-        border=ft.Border.only(
-            bottom=ft.BorderSide(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE))
-        ),
+        padding=ft.Padding(left=14, right=6, top=6, bottom=6),
+        bgcolor=BG_CHROME,
+        border=ft.Border.only(bottom=ft.BorderSide(1, BORDER_SUBTLE)),
         content=ft.Row(
             spacing=4,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
-                ft.Icon(ft.Icons.SEARCH_ROUNDED, size=18, color=ft.Colors.ON_SURFACE_VARIANT),
+                ft.Icon(ft.Icons.SEARCH_ROUNDED, size=18, color=ACCENT_CYAN),
                 chat_search_field,
                 starred_filter_btn,
                 chat_search_count_text,
@@ -1438,6 +1521,7 @@ def main(page: ft.Page):
                 ft.IconButton(
                     icon=ft.Icons.CLOSE_ROUNDED,
                     icon_size=18,
+                    icon_color=TEXT_MUTED,
                     tooltip="Close search",
                     on_click=toggle_chat_search,
                 ),
@@ -1449,6 +1533,7 @@ def main(page: ft.Page):
     suggest_memory_label = ft.Text(
         "",
         size=11.5,
+        color=TEXT_PRIMARY,
         expand=True,
         max_lines=1,
         overflow=ft.TextOverflow.ELLIPSIS,
@@ -1467,20 +1552,21 @@ def main(page: ft.Page):
 
     suggest_memory_bar = ft.Container(
         visible=False,
-        padding=ft.Padding(left=12, right=8, top=6, bottom=6),
+        padding=ft.Padding(left=12, right=8, top=5, bottom=5),
         border_radius=12,
-        bgcolor=ft.Colors.SURFACE_CONTAINER,
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.14, ft.Colors.PRIMARY)),
+        bgcolor=BG_SURFACE,
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.35, ACCENT_CYAN)),
         content=ft.Row(
             spacing=6,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
-                ft.Icon(ft.Icons.LIGHTBULB_OUTLINE_ROUNDED, size=16, color=ft.Colors.PRIMARY),
+                ft.Icon(ft.Icons.LIGHTBULB_OUTLINE_ROUNDED, size=16, color=ACCENT_CYAN),
                 suggest_memory_label,
                 ft.TextButton("Save 📌", on_click=accept_suggested_memory),
                 ft.IconButton(
                     icon=ft.Icons.CLOSE_ROUNDED,
                     icon_size=15,
+                    icon_color=TEXT_MUTED,
                     style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                     on_click=dismiss_suggested_memory,
                 ),
@@ -1490,6 +1576,7 @@ def main(page: ft.Page):
 
     chat_stage = ft.Container(
         expand=True,
+        bgcolor=BG_CANVAS,
         content=ft.Column(
             expand=True,
             spacing=0,
@@ -1497,10 +1584,7 @@ def main(page: ft.Page):
                 chat_search_bar,
                 ft.Stack(
                     expand=True,
-                    controls=[
-                        chat_list,
-                        scroll_down_btn,
-                    ],
+                    controls=[chat_list, scroll_down_btn],
                 ),
             ],
         ),
@@ -1518,14 +1602,9 @@ def main(page: ft.Page):
                     ft.Container(
                         padding=ft.Padding(left=12, right=12, top=4, bottom=4),
                         border_radius=12,
-                        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
-                        border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
-                        content=ft.Text(
-                            day_label,
-                            size=11,
-                            weight=ft.FontWeight.W_500,
-                            color=ft.Colors.ON_SURFACE_VARIANT,
-                        ),
+                        bgcolor=BG_SURFACE,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        content=ft.Text(day_label, size=10.5, weight=ft.FontWeight.W_600, color=TEXT_MUTED),
                     )
                 ],
             )
@@ -1549,7 +1628,7 @@ def main(page: ft.Page):
                 ft.IconButton(
                     icon=ft.Icons.REFRESH_ROUNDED,
                     icon_size=14,
-                    icon_color=ft.Colors.ERROR,
+                    icon_color=ACCENT_RED,
                     tooltip="Retry sending",
                     style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                     on_click=on_retry,
@@ -1561,7 +1640,7 @@ def main(page: ft.Page):
                 ft.IconButton(
                     icon=ft.Icons.STAR_ROUNDED if is_starred else ft.Icons.STAR_OUTLINE_ROUNDED,
                     icon_size=14,
-                    icon_color=ft.Colors.AMBER if is_starred else ft.Colors.with_opacity(0.75, fg_color),
+                    icon_color=ACCENT_AMBER if is_starred else ft.Colors.with_opacity(0.65, fg_color),
                     tooltip="Star / Unstar message",
                     style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                     on_click=lambda e, idx=msg_index: toggle_star_index(idx),
@@ -1573,7 +1652,7 @@ def main(page: ft.Page):
                 ft.IconButton(
                     icon=ft.Icons.COPY_ROUNDED,
                     icon_size=13,
-                    icon_color=ft.Colors.with_opacity(0.75, fg_color),
+                    icon_color=ft.Colors.with_opacity(0.65, fg_color),
                     tooltip="Copy message",
                     style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                     on_click=lambda e, t=copy_text: copy_to_clipboard(t),
@@ -1585,7 +1664,7 @@ def main(page: ft.Page):
                 ft.IconButton(
                     icon=ft.Icons.PUSH_PIN_ROUNDED,
                     icon_size=13,
-                    icon_color=ft.Colors.with_opacity(0.75, fg_color),
+                    icon_color=ft.Colors.with_opacity(0.65, fg_color),
                     tooltip="Save to Dikshu Memory",
                     style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                     on_click=lambda e, t=pin_text: add_memory_note(t, check_conflict=True),
@@ -1597,35 +1676,24 @@ def main(page: ft.Page):
                 ft.IconButton(
                     icon=ft.Icons.VOLUME_UP_ROUNDED,
                     icon_size=14,
-                    icon_color=ft.Colors.with_opacity(0.75, fg_color),
+                    icon_color=ft.Colors.with_opacity(0.65, fg_color),
                     tooltip="Listen aloud",
                     style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
                     on_click=lambda e, t=speak_text: speak_text_async(t),
                 )
             )
 
-        footer_controls.append(
-            ft.Text(
-                ts_text,
-                size=10.5,
-                color=ft.Colors.with_opacity(0.7, fg_color),
-            )
-        )
+        footer_controls.append(ft.Text(ts_text, size=10, color=ft.Colors.with_opacity(0.68, fg_color)))
 
         if is_user:
             footer_controls.append(
-                ft.Text(
-                    "✓✓",
-                    size=10.5,
-                    weight=ft.FontWeight.BOLD,
-                    color=ft.Colors.with_opacity(0.9, fg_color),
-                )
+                ft.Text("✓✓", size=10, weight=ft.FontWeight.BOLD, color=ft.Colors.with_opacity(0.88, fg_color))
             )
 
         return ft.Row(
             alignment=ft.MainAxisAlignment.END,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            spacing=4,
+            spacing=3,
             tight=True,
             controls=footer_controls,
         )
@@ -1640,29 +1708,24 @@ def main(page: ft.Page):
     ) -> ft.Row:
         if is_search_match:
             border_width = 1.5
-            border_color = ft.Colors.with_opacity(0.7, ft.Colors.PRIMARY)
+            border_color = ACCENT_CYAN
         elif is_cid_case and not is_user:
             border_width = 1
-            border_color = ft.Colors.with_opacity(0.55, ft.Colors.AMBER)
+            border_color = ft.Colors.with_opacity(0.55, ACCENT_AMBER)
+        elif is_user:
+            border_width = 0
+            border_color = ft.Colors.TRANSPARENT
         else:
             border_width = 1
-            border_color = ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)
+            border_color = BORDER_SUBTLE
 
-        bubble_bg = (
-            ft.Colors.PRIMARY
-            if is_user
-            else (
-                ft.Colors.with_opacity(0.95, ft.Colors.SURFACE_CONTAINER_HIGHEST)
-                if is_cid_case
-                else ft.Colors.SECONDARY_CONTAINER
-            )
-        )
+        bubble_bg = ACCENT_BLUE if is_user else (BG_SURFACE_ALT if is_cid_case else BG_SURFACE)
         bubble_box = ft.Container(
             content=content_control,
             bgcolor=None if (is_user and user_gradient) else bubble_bg,
             gradient=user_gradient if is_user else None,
-            border=ft.Border.all(border_width, border_color),
-            padding=ft.Padding(left=13, right=13, top=10, bottom=7),
+            border=ft.Border.all(border_width, border_color) if border_width > 0 else None,
+            padding=ft.Padding(left=14, right=14, top=10, bottom=7),
             border_radius=make_bubble_radius(is_user),
             width=MAX_BUBBLE_WIDTH,
         )
@@ -1695,16 +1758,12 @@ def main(page: ft.Page):
         return ft.Container(
             padding=10,
             border_radius=12,
-            bgcolor=ft.Colors.with_opacity(0.14, fg_color),
+            bgcolor=ft.Colors.with_opacity(0.12, fg_color),
             content=ft.Row(
                 spacing=8,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 controls=[
-                    ft.Icon(
-                        icon=ft.Icons.DESCRIPTION_ROUNDED,
-                        color=fg_color,
-                        size=22,
-                    ),
+                    ft.Icon(icon=ft.Icons.DESCRIPTION_ROUNDED, color=fg_color, size=22),
                     ft.Column(
                         spacing=2,
                         tight=True,
@@ -1718,11 +1777,7 @@ def main(page: ft.Page):
                                 max_lines=1,
                                 overflow=ft.TextOverflow.ELLIPSIS,
                             ),
-                            ft.Text(
-                                subtitle,
-                                color=ft.Colors.with_opacity(0.8, fg_color),
-                                size=11,
-                            ),
+                            ft.Text(subtitle, color=ft.Colors.with_opacity(0.75, fg_color), size=11),
                         ],
                     ),
                 ],
@@ -1734,11 +1789,7 @@ def main(page: ft.Page):
         default_sub = f"Voice Note • {size_str}" if size_str else "Voice Note"
         can_play = bool(audio_path and os.path.exists(audio_path) and hasattr(ft, "Audio"))
 
-        subtitle_ctrl = ft.Text(
-            default_sub,
-            color=ft.Colors.with_opacity(0.8, fg_color),
-            size=11,
-        )
+        subtitle_ctrl = ft.Text(default_sub, color=ft.Colors.with_opacity(0.75, fg_color), size=11)
         play_btn = ft.IconButton(
             icon=ft.Icons.PLAY_ARROW_ROUNDED if can_play else ft.Icons.GRAPHIC_EQ_ROUNDED,
             icon_color=fg_color,
@@ -1835,8 +1886,7 @@ def main(page: ft.Page):
                     show_snack("Audio play nahi ho paya is device par.")
 
             def _on_state(state_str):
-                st = str(state_str).lower()
-                if st == "completed":
+                if str(state_str).lower() == "completed":
                     _reset_card_ui()
                     if current_audio_state.get("player") is card_state.get("player"):
                         current_audio_state["playing"] = False
@@ -1855,7 +1905,7 @@ def main(page: ft.Page):
         return ft.Container(
             padding=10,
             border_radius=12,
-            bgcolor=ft.Colors.with_opacity(0.14, fg_color),
+            bgcolor=ft.Colors.with_opacity(0.12, fg_color),
             content=ft.Row(
                 spacing=6,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -1886,19 +1936,14 @@ def main(page: ft.Page):
         return ft.Container(
             padding=ft.Padding(left=8, right=8, top=3, bottom=3),
             border_radius=8,
-            bgcolor=ft.Colors.with_opacity(0.18, ft.Colors.AMBER),
-            border=ft.Border.all(1, ft.Colors.with_opacity(0.45, ft.Colors.AMBER)),
+            bgcolor=ft.Colors.with_opacity(0.15, ACCENT_AMBER),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.45, ACCENT_AMBER)),
             content=ft.Row(
                 spacing=5,
                 tight=True,
                 controls=[
-                    ft.Icon(ft.Icons.SEARCH_ROUNDED, size=13, color=ft.Colors.AMBER),
-                    ft.Text(
-                        "CID CASE DOSSIER",
-                        size=10,
-                        weight=ft.FontWeight.BOLD,
-                        color=fg_color,
-                    ),
+                    ft.Icon(ft.Icons.SEARCH_ROUNDED, size=12, color=ACCENT_AMBER),
+                    ft.Text("CID CASE DOSSIER", size=9.5, weight=ft.FontWeight.BOLD, color=ACCENT_AMBER),
                 ],
             ),
         )
@@ -1921,7 +1966,7 @@ def main(page: ft.Page):
         clean_text = repair_mojibake(text)
         maybe_add_day_divider(date_iso)
         items: list[ft.Control] = []
-        fg_color = ft.Colors.WHITE if is_user else ft.Colors.ON_SECONDARY_CONTAINER
+        fg_color = ft.Colors.WHITE if is_user else TEXT_PRIMARY
         ts_str = timestamp if timestamp is not None else current_timestamp()
 
         if is_cid_case and not is_user:
@@ -1934,35 +1979,26 @@ def main(page: ft.Page):
                     border_radius=12,
                     clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
                     on_click=lambda e, p=valid_imgs[0]: open_lightbox(p),
-                    content=ft.Image(
-                        src=valid_imgs[0],
-                        width=250,
-                        height=175,
-                        fit=ft.BoxFit.CONTAIN,
-                    ),
+                    content=ft.Image(src=valid_imgs[0], width=250, height=175, fit=ft.BoxFit.CONTAIN),
                 )
             )
         elif len(valid_imgs) > 1:
-            thumb_grid = ft.Row(
-                wrap=True,
-                spacing=6,
-                run_spacing=6,
-                controls=[
-                    ft.Container(
-                        border_radius=8,
-                        clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                        on_click=lambda e, p=img_p: open_lightbox(p),
-                        content=ft.Image(
-                            src=img_p,
-                            width=80,
-                            height=80,
-                            fit=ft.BoxFit.COVER,
-                        ),
-                    )
-                    for img_p in valid_imgs
-                ],
+            items.append(
+                ft.Row(
+                    wrap=True,
+                    spacing=6,
+                    run_spacing=6,
+                    controls=[
+                        ft.Container(
+                            border_radius=8,
+                            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                            on_click=lambda e, p=img_p: open_lightbox(p),
+                            content=ft.Image(src=img_p, width=80, height=80, fit=ft.BoxFit.COVER),
+                        )
+                        for img_p in valid_imgs
+                    ],
+                )
             )
-            items.append(thumb_grid)
 
         for d in docs or []:
             items.append(build_doc_card(d.get("name", "Document"), d.get("path"), fg_color))
@@ -1973,19 +2009,10 @@ def main(page: ft.Page):
         txt_control = None
         if clean_text:
             if is_user or is_error_reply:
-                txt_control = ft.Text(
-                    clean_text,
-                    color=fg_color,
-                    size=15,
-                    selectable=True,
-                )
+                txt_control = ft.Text(clean_text, color=fg_color, size=14.5, selectable=True)
             else:
-                txt_control = make_rich_or_plain_text(clean_text, fg_color, size=15.0)
+                txt_control = make_rich_or_plain_text(clean_text, fg_color, size=14.5)
             items.append(txt_control)
-
-        allow_pin = bool(clean_text) and not is_error_reply
-        allow_speak = bool(clean_text) and not is_user and not is_error_reply
-        allow_copy = bool(clean_text)
 
         if ts_str:
             items.append(
@@ -1995,17 +2022,13 @@ def main(page: ft.Page):
                     is_user=is_user,
                     msg_index=msg_index,
                     is_starred=is_starred,
-                    speak_text=clean_text if allow_speak else None,
-                    pin_text=clean_text if allow_pin else None,
-                    copy_text=clean_text if allow_copy else None,
+                    speak_text=clean_text if (clean_text and not is_user and not is_error_reply) else None,
+                    pin_text=clean_text if (clean_text and not is_error_reply) else None,
+                    copy_text=clean_text or None,
                 )
             )
 
-        bubble_content = (
-            ft.Column(spacing=6, tight=True, controls=items)
-            if len(items) > 1
-            else items[0]
-        )
+        bubble_content = ft.Column(spacing=6, tight=True, controls=items) if len(items) > 1 else items[0]
         chat_list.controls.append(
             build_bubble_row(
                 bubble_content,
@@ -2094,13 +2117,12 @@ def main(page: ft.Page):
         sync_header_state(
             "CID investigation chalu hai..." if cid_mode_state["active"] else "Dixit likh raha hai..."
         )
-        fg_color = ft.Colors.ON_SECONDARY_CONTAINER
         dots = [
             ft.Container(
                 width=8,
                 height=8,
                 border_radius=4,
-                bgcolor=fg_color,
+                bgcolor=ACCENT_CYAN,
                 offset=ft.Offset(0, 0),
                 scale=1.0,
                 animate_offset=ft.Animation(160, ft.AnimationCurve.EASE_IN_OUT),
@@ -2111,27 +2133,27 @@ def main(page: ft.Page):
         stop_stream_btn = ft.IconButton(
             icon=ft.Icons.STOP_CIRCLE_OUTLINED,
             icon_size=18,
-            icon_color=ft.Colors.ERROR,
+            icon_color=ACCENT_RED,
             tooltip="Stop generating",
             style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
             on_click=stop_active_stream,
         )
-        wave_row = ft.Row(
-            spacing=6,
-            alignment=ft.MainAxisAlignment.CENTER,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            controls=[*dots, stop_stream_btn],
-        )
-        bubble_container = ft.Container(
-            content=wave_row,
-            bgcolor=ft.Colors.SECONDARY_CONTAINER,
-            border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)),
-            padding=ft.Padding(left=14, right=10, top=10, bottom=10),
-            border_radius=make_bubble_radius(False),
-        )
         row_control = ft.Row(
             alignment=ft.MainAxisAlignment.START,
-            controls=[bubble_container],
+            controls=[
+                ft.Container(
+                    content=ft.Row(
+                        spacing=6,
+                        alignment=ft.MainAxisAlignment.CENTER,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[*dots, stop_stream_btn],
+                    ),
+                    bgcolor=BG_SURFACE,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
+                    padding=ft.Padding(left=14, right=10, top=10, bottom=10),
+                    border_radius=make_bubble_radius(False),
+                )
+            ],
         )
         chat_list.controls.append(row_control)
         page.run_task(force_scroll_bottom, True)
@@ -2159,39 +2181,27 @@ def main(page: ft.Page):
             telemetry_hud.on_text_update(clean_partial)
             if not stream_state["started"]:
                 stream_state["started"] = True
-                txt_ctrl = ft.Text(
-                    clean_partial,
-                    color=fg_color,
-                    size=15,
-                    selectable=True,
-                )
+                txt_ctrl = ft.Text(clean_partial, color=TEXT_PRIMARY, size=14.5, selectable=True)
                 stream_state["text_ctrl"] = txt_ctrl
                 body_items: list[ft.Control] = []
                 if is_cid:
-                    body_items.append(build_cid_header_pill(fg_color))
+                    body_items.append(build_cid_header_pill(TEXT_PRIMARY))
                 body_items.append(txt_ctrl)
                 body_items.append(
                     ft.Row(
                         alignment=ft.MainAxisAlignment.END,
-                        controls=[
-                            ft.TextButton(
-                                "Stop ⏹️",
-                                on_click=stop_active_stream,
-                            )
-                        ],
+                        controls=[ft.TextButton("Stop ⏹️", on_click=stop_active_stream)],
                     )
                 )
                 row_control.controls = [
                     ft.Container(
                         content=ft.Column(spacing=5, tight=True, controls=body_items),
-                        bgcolor=ft.Colors.SECONDARY_CONTAINER,
+                        bgcolor=BG_SURFACE,
                         border=ft.Border.all(
                             1,
-                            ft.Colors.with_opacity(0.55, ft.Colors.AMBER)
-                            if is_cid
-                            else ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE),
+                            ft.Colors.with_opacity(0.55, ACCENT_AMBER) if is_cid else BORDER_SUBTLE,
                         ),
-                        padding=ft.Padding(left=13, right=13, top=10, bottom=8),
+                        padding=ft.Padding(left=14, right=14, top=10, bottom=8),
                         border_radius=make_bubble_radius(False),
                         width=MAX_BUBBLE_WIDTH,
                     )
@@ -2216,19 +2226,19 @@ def main(page: ft.Page):
             sync_header_state()
             reply_ts = ts_str or current_timestamp()
             txt_control = (
-                ft.Text(clean_final, color=fg_color, size=15, selectable=True)
+                ft.Text(clean_final, color=TEXT_PRIMARY, size=14.5, selectable=True)
                 if is_error
-                else make_rich_or_plain_text(clean_final, fg_color, size=15.0)
+                else make_rich_or_plain_text(clean_final, TEXT_PRIMARY, size=14.5)
             )
             body_items: list[ft.Control] = []
             if is_cid and not is_error:
-                body_items.append(build_cid_header_pill(fg_color))
+                body_items.append(build_cid_header_pill(TEXT_PRIMARY))
             body_items.extend(
                 [
                     txt_control,
                     build_timestamp_footer(
                         reply_ts,
-                        fg_color,
+                        TEXT_PRIMARY,
                         is_user=False,
                         msg_index=msg_index,
                         is_starred=(msg_index in starred_indices) if msg_index is not None else False,
@@ -2239,22 +2249,17 @@ def main(page: ft.Page):
                     ),
                 ]
             )
-            bubble_body = ft.Column(
-                spacing=5,
-                tight=True,
-                controls=body_items,
-            )
             row_control.controls = [
                 ft.Container(
-                    content=bubble_body,
-                    bgcolor=ft.Colors.SECONDARY_CONTAINER,
+                    content=ft.Column(spacing=5, tight=True, controls=body_items),
+                    bgcolor=BG_SURFACE_ALT if (is_cid and not is_error) else BG_SURFACE,
                     border=ft.Border.all(
                         1,
-                        ft.Colors.with_opacity(0.55, ft.Colors.AMBER)
+                        ft.Colors.with_opacity(0.55, ACCENT_AMBER)
                         if (is_cid and not is_error)
-                        else ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE),
+                        else BORDER_SUBTLE,
                     ),
-                    padding=ft.Padding(left=13, right=13, top=10, bottom=7),
+                    padding=ft.Padding(left=14, right=14, top=10, bottom=7),
                     border_radius=make_bubble_radius(False),
                     width=MAX_BUBBLE_WIDTH,
                 )
@@ -2326,9 +2331,7 @@ def main(page: ft.Page):
 
         chat_search_state["match_keys"] = match_keys
         if search_q or starred_only:
-            chat_search_count_text.value = (
-                f"0/{len(match_keys)}" if match_keys else "0 matches"
-            )
+            chat_search_count_text.value = f"0/{len(match_keys)}" if match_keys else "0 matches"
             prev_match_btn.disabled = len(match_keys) == 0
             next_match_btn.disabled = len(match_keys) == 0
         else:
@@ -2363,12 +2366,12 @@ def main(page: ft.Page):
         cid_mode_state["active"] = not cid_mode_state["active"]
         if cid_mode_state["active"]:
             active_lens_state["key"] = "CID Dossier"
-            cid_drawer_btn.icon_color = ft.Colors.AMBER
+            cid_drawer_btn.icon_color = ACCENT_AMBER
             user_input.hint_text = "CID Mode ON: case, photo, ya doc bhej..."
         else:
             if active_lens_state["key"] == "CID Dossier":
                 active_lens_state["key"] = "Normal"
-            cid_drawer_btn.icon_color = ft.Colors.ON_SURFACE_VARIANT
+            cid_drawer_btn.icon_color = TEXT_MUTED
             user_input.hint_text = "Message Dikshu..."
         refresh_lens_row()
         sync_header_state()
@@ -2379,6 +2382,10 @@ def main(page: ft.Page):
         password=True,
         can_reveal_password=True,
         value=load_saved_device_key(),
+        bgcolor=BG_SURFACE,
+        border_color=BORDER_SUBTLE,
+        focused_border_color=ACCENT_CYAN,
+        border_radius=12,
     )
 
     def close_key_dialog(e=None):
@@ -2393,15 +2400,13 @@ def main(page: ft.Page):
 
     key_dialog = ft.AlertDialog(
         modal=True,
-        title=ft.Text("Set Gemini API Key"),
+        bgcolor=BG_CHROME,
+        title=ft.Text("Set Gemini API Key", color=TEXT_PRIMARY, weight=ft.FontWeight.W_600),
         content=ft.Column(
             tight=True,
             spacing=8,
             controls=[
-                ft.Text(
-                    "Is device par Gemini API key save kar le bhai:",
-                    size=13,
-                ),
+                ft.Text("Is device par Gemini API key save kar le bhai:", size=13, color=TEXT_MUTED),
                 key_field,
             ],
         ),
@@ -2420,16 +2425,11 @@ def main(page: ft.Page):
     avatar_badge = ft.Container(
         width=36,
         height=36,
-        border_radius=18,
+        border_radius=12,
         gradient=user_gradient,
-        bgcolor=ft.Colors.PRIMARY,
+        bgcolor=ACCENT_BLUE,
         alignment=ft.Alignment(0, 0),
-        content=ft.Text(
-            "D",
-            color=ft.Colors.WHITE,
-            weight=ft.FontWeight.BOLD,
-            size=16,
-        ),
+        content=ft.Text("D", color=ft.Colors.WHITE, weight=ft.FontWeight.BOLD, size=16),
     )
 
     def build_appbar_overflow_menu(
@@ -2440,7 +2440,7 @@ def main(page: ft.Page):
     ) -> ft.PopupMenuButton:
         """Groups secondary AppBar actions into a single overflow menu for mobile headroom."""
         def _item(label: str, icon, handler, is_danger: bool = False) -> ft.PopupMenuItem:
-            fg = ft.Colors.ERROR if is_danger else ft.Colors.ON_SURFACE
+            fg = ACCENT_RED if is_danger else TEXT_PRIMARY
             return ft.PopupMenuItem(
                 content=ft.Row(
                     spacing=10,
@@ -2465,20 +2465,23 @@ def main(page: ft.Page):
         )
         return ft.PopupMenuButton(
             icon=ft.Icons.MORE_VERT_ROUNDED,
+            icon_color=TEXT_MUTED,
             tooltip="More options",
+            bgcolor=BG_CHROME,
             items=menu_items,
         )
 
-    
     page.appbar = ft.AppBar(
+        bgcolor=BG_CHROME,
+        elevation=0,
         leading=ft.Container(
-            padding=ft.Padding(left=10, top=6, bottom=6),
+            padding=ft.Padding(left=12, top=8, bottom=8),
             content=ft.Stack(
                 width=38,
                 height=38,
                 controls=[
                     avatar_badge,
-                    ft.Container(right=0, bottom=0, content=presence_dot),
+                    ft.Container(right=-1, bottom=-1, content=presence_dot),
                 ],
             ),
         ),
@@ -2490,24 +2493,25 @@ def main(page: ft.Page):
                     spacing=6,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
-                        ft.Text("Dixit", weight=ft.FontWeight.BOLD, size=17),
+                        ft.Text("Dixit", weight=ft.FontWeight.BOLD, size=17, color=TEXT_PRIMARY),
                         cid_badge,
                     ],
                 ),
                 status_text,
             ],
         ),
-        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
         actions=[
             delete_selected_btn,
             quiet_mode_btn,
             ft.IconButton(
                 icon=ft.Icons.SEARCH_ROUNDED,
+                icon_color=TEXT_MUTED,
                 tooltip="Search Chat",
                 on_click=toggle_chat_search,
             ),
             ft.IconButton(
                 icon=ft.Icons.PSYCHOLOGY_ROUNDED,
+                icon_color=ACCENT_CYAN,
                 tooltip="Dikshu Memory Vault",
                 on_click=open_memory_dialog,
             ),
@@ -2531,17 +2535,12 @@ def main(page: ft.Page):
             return
         followup_row.controls = [
             ft.Container(
-                padding=ft.Padding(left=10, right=10, top=5, bottom=5),
+                padding=ft.Padding(left=11, right=11, top=5, bottom=5),
                 border_radius=14,
-                bgcolor=ft.Colors.SURFACE_CONTAINER,
-                border=ft.Border.all(1, ft.Colors.with_opacity(0.14, ft.Colors.PRIMARY)),
+                bgcolor=BG_SURFACE,
+                border=ft.Border.all(1, ft.Colors.with_opacity(0.35, ACCENT_CYAN)),
                 on_click=lambda e, prompt=f_prompt: dispatch_send(prompt),
-                content=ft.Text(
-                    f"↳ {f_label}",
-                    size=11,
-                    color=ft.Colors.PRIMARY,
-                    weight=ft.FontWeight.W_500,
-                ),
+                content=ft.Text(f"↳ {f_label}", size=11, color=ACCENT_CYAN, weight=ft.FontWeight.W_500),
             )
             for f_label, f_prompt in chips
         ]
@@ -2560,64 +2559,52 @@ def main(page: ft.Page):
             is_selected = active_lens_state["key"] == key
             lens_row.controls.append(
                 ft.Container(
-                    padding=ft.Padding(left=10, right=10, top=5, bottom=5),
+                    padding=ft.Padding(left=11, right=11, top=5, bottom=5),
                     border_radius=14,
-                    bgcolor=ft.Colors.PRIMARY_CONTAINER if is_selected else ft.Colors.SURFACE_CONTAINER,
-                    border=ft.Border.all(
-                        1,
-                        ft.Colors.PRIMARY if is_selected else ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE),
-                    ),
+                    bgcolor=ft.Colors.with_opacity(0.18, ACCENT_CYAN) if is_selected else BG_SURFACE,
+                    border=ft.Border.all(1, ACCENT_CYAN if is_selected else BORDER_SUBTLE),
                     on_click=lambda e, k=key: select_reply_lens(k),
                     content=ft.Text(
                         short_label,
                         size=11,
                         weight=ft.FontWeight.W_600 if is_selected else ft.FontWeight.NORMAL,
-                        color=ft.Colors.ON_PRIMARY_CONTAINER if is_selected else ft.Colors.ON_SURFACE,
+                        color=ACCENT_CYAN if is_selected else TEXT_MUTED,
                     ),
                 )
             )
 
-    preview_items_row = ft.Row(
-        spacing=8,
-        scroll=ft.ScrollMode.AUTO,
-        expand=True,
-    )
-    preview_summary_text = ft.Text(
-        "",
-        size=12,
-        weight=ft.FontWeight.W_500,
-    )
+    preview_items_row = ft.Row(spacing=8, scroll=ft.ScrollMode.AUTO, expand=True)
+    preview_summary_text = ft.Text("", size=12, weight=ft.FontWeight.W_500, color=TEXT_PRIMARY)
+    vibe_row = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO, controls=[])
 
-    vibe_row = ft.Row(
-        spacing=6,
-        scroll=ft.ScrollMode.AUTO,
-        controls=[],
-    )
     plus_btn = ft.IconButton(
         icon=ft.Icons.ADD_ROUNDED,
-        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        icon_color=TEXT_MUTED,
         tooltip="More options & attachments",
     )
     user_input = ft.TextField(
         hint_text="Message Dikshu...",
         expand=True,
-        border=ft.OutlineInputBorder(border_radius=24),
-        content_padding=ft.Padding(left=14, right=14, top=10, bottom=10),
+        border=ft.InputBorder.NONE,
+        color=TEXT_PRIMARY,
+        hint_style=ft.TextStyle(color=TEXT_MUTED, size=14),
+        content_padding=ft.Padding(left=6, right=6, top=10, bottom=10),
     )
     mic_inline_btn = ft.IconButton(
         icon=ft.Icons.MIC_ROUNDED,
-        icon_color=ft.Colors.PRIMARY,
+        icon_color=ACCENT_CYAN,
         tooltip="Record or Attach Voice Note",
     )
     send_btn = ft.IconButton(
         visible=False,
-        icon=ft.Icons.SEND_ROUNDED,
-        icon_color=ft.Colors.PRIMARY,
+        icon=ft.Icons.ARROW_UPWARD_ROUNDED,
+        icon_color=ft.Colors.WHITE,
+        bgcolor=ACCENT_BLUE,
         tooltip="Send message",
     )
     cid_drawer_btn = ft.IconButton(
         icon=ft.Icons.SEARCH_ROUNDED,
-        icon_color=ft.Colors.ON_SURFACE_VARIANT,
+        icon_color=TEXT_MUTED,
         tooltip="Toggle CID Case Mode",
     )
 
@@ -2675,59 +2662,41 @@ def main(page: ft.Page):
                     content=ft.Stack(
                         expand=True,
                         controls=[
-                            ft.Image(
-                                src=item["path"],
-                                width=62,
-                                height=62,
-                                fit=ft.BoxFit.COVER,
-                            ),
+                            ft.Image(src=item["path"], width=62, height=62, fit=ft.BoxFit.COVER),
                             ft.Container(
                                 right=2,
                                 top=2,
-                                bgcolor=ft.Colors.with_opacity(0.68, ft.Colors.BLACK),
+                                bgcolor=ft.Colors.with_opacity(0.75, ft.Colors.BLACK),
                                 border_radius=10,
                                 padding=2,
-                                content=ft.Icon(
-                                    icon=ft.Icons.CLOSE_ROUNDED,
-                                    size=14,
-                                    color=ft.Colors.WHITE,
-                                ),
+                                content=ft.Icon(icon=ft.Icons.CLOSE_ROUNDED, size=14, color=ft.Colors.WHITE),
                                 on_click=make_remove_handler(idx),
                             ),
                         ],
                     ),
                 )
             else:
-                icon_name = (
-                    ft.Icons.MIC_ROUNDED if item["kind"] == "audio" else ft.Icons.DESCRIPTION_ROUNDED
-                )
+                icon_name = ft.Icons.MIC_ROUNDED if item["kind"] == "audio" else ft.Icons.DESCRIPTION_ROUNDED
                 chip = ft.Container(
                     padding=ft.Padding(left=8, right=6, top=6, bottom=6),
                     border_radius=12,
-                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
-                    border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
+                    bgcolor=BG_SURFACE_ALT,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
                     content=ft.Row(
                         spacing=6,
                         tight=True,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
-                            ft.Icon(
-                                icon=icon_name,
-                                size=20,
-                                color=ft.Colors.PRIMARY,
-                            ),
+                            ft.Icon(icon=icon_name, size=18, color=ACCENT_CYAN),
                             ft.Text(
                                 item["name"],
                                 size=12,
+                                color=TEXT_PRIMARY,
                                 max_lines=1,
                                 overflow=ft.TextOverflow.ELLIPSIS,
                                 width=95,
                             ),
-                            ft.Icon(
-                                icon=ft.Icons.CLOSE_ROUNDED,
-                                size=15,
-                                on_click=make_remove_handler(idx),
-                            ),
+                            ft.Icon(icon=ft.Icons.CLOSE_ROUNDED, size=15, color=TEXT_MUTED, on_click=make_remove_handler(idx)),
                         ],
                     ),
                 )
@@ -2746,8 +2715,8 @@ def main(page: ft.Page):
         visible=False,
         padding=ft.Padding(left=12, right=8, top=6, bottom=6),
         border_radius=14,
-        bgcolor=ft.Colors.SURFACE_CONTAINER,
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
+        bgcolor=BG_SURFACE,
+        border=ft.Border.all(1, BORDER_SUBTLE),
         content=ft.Column(
             spacing=6,
             tight=True,
@@ -2758,6 +2727,7 @@ def main(page: ft.Page):
                         preview_summary_text,
                         ft.IconButton(
                             icon=ft.Icons.CLOSE_ROUNDED,
+                            icon_color=TEXT_MUTED,
                             tooltip="Clear all attachments",
                             on_click=clear_attachment,
                         ),
@@ -2854,11 +2824,7 @@ def main(page: ft.Page):
                 if img_path and os.path.exists(img_path):
                     reply_ts = current_timestamp()
                     reply_date = current_date_iso()
-                    caption = build_scene_caption_preset(
-                        raw_prompt,
-                        meta,
-                        active_lens_state["key"],
-                    )
+                    caption = build_scene_caption_preset(raw_prompt, meta, active_lens_state["key"])
                     chat_history.append(
                         {
                             "role": "model",
@@ -2952,7 +2918,7 @@ def main(page: ft.Page):
                 recording_state["seconds"] = 0
                 recording_state["stop_event"] = stop_ev
                 mic_inline_btn.icon = ft.Icons.STOP_CIRCLE_ROUNDED
-                mic_inline_btn.icon_color = ft.Colors.ERROR
+                mic_inline_btn.icon_color = ACCENT_RED
                 sync_header_state("Recording 00:00...")
                 page.run_task(_run_recording_timer, stop_ev)
                 page.update()
@@ -2965,19 +2931,13 @@ def main(page: ft.Page):
                 recording_state["path"] = None
                 recording_state["seconds"] = 0
                 mic_inline_btn.icon = ft.Icons.MIC_ROUNDED
-                mic_inline_btn.icon_color = ft.Colors.PRIMARY
+                mic_inline_btn.icon_color = ACCENT_CYAN
                 sync_header_state()
                 ok, _ = validate_attachment_guardrails(target_path or "", "audio")
                 if target_path and ok and len(attachments) < MAX_ATTACHMENTS:
                     base_name = os.path.basename(target_path)
                     label = f"{base_name} ({rec_secs}s)" if rec_secs > 0 else base_name
-                    attachments.append(
-                        {
-                            "kind": "audio",
-                            "path": target_path,
-                            "name": label,
-                        }
-                    )
+                    attachments.append({"kind": "audio", "path": target_path, "name": label})
                     refresh_preview_bar()
                 else:
                     show_snack("Mic recording empty thi—audio file pick kar le bhai.")
@@ -2993,7 +2953,7 @@ def main(page: ft.Page):
             recording_state["path"] = None
             recording_state["seconds"] = 0
             mic_inline_btn.icon = ft.Icons.MIC_ROUNDED
-            mic_inline_btn.icon_color = ft.Colors.PRIMARY
+            mic_inline_btn.icon_color = ACCENT_CYAN
             sync_header_state()
             files = await file_picker.pick_files(
                 allow_multiple=False,
@@ -3014,14 +2974,7 @@ def main(page: ft.Page):
         for img in img_items:
             try:
                 mime_type, b64_data = encode_image_file(img["path"])
-                user_parts.append(
-                    {
-                        "inline_data": {
-                            "mime_type": mime_type,
-                            "data": b64_data,
-                        }
-                    }
-                )
+                user_parts.append({"inline_data": {"mime_type": mime_type, "data": b64_data}})
             except Exception as ex:
                 return None, f"`{img.get('name', 'Photo')}` read nahi ho payi bhai! ({ex})"
 
@@ -3034,14 +2987,7 @@ def main(page: ft.Page):
         for aud in aud_items:
             try:
                 mime_type, b64_data = encode_audio_file(aud["path"])
-                user_parts.append(
-                    {
-                        "inline_data": {
-                            "mime_type": mime_type,
-                            "data": b64_data,
-                        }
-                    }
-                )
+                user_parts.append({"inline_data": {"mime_type": mime_type, "data": b64_data}})
             except Exception as ex:
                 return None, f"`{aud.get('name', 'Voice Note')}` read nahi ho payi bhai! ({ex})"
 
@@ -3062,9 +3008,7 @@ def main(page: ft.Page):
             )
         elif len(doc_items) == 1:
             d_name = doc_items[0].get("name", "file")
-            default_prompt = (
-                f"Is document ({d_name}) ko check kar, main baatein bata, aur apna reaction de!"
-            )
+            default_prompt = f"Is document ({d_name}) ko check kar, main baatein bata, aur apna reaction de!"
         else:
             default_prompt = ""
 
@@ -3084,13 +3028,7 @@ def main(page: ft.Page):
         cancel_event: threading.Event,
     ) -> tuple[bool, str, str | None]:
         def _open_stream(sess: requests.Session):
-            return sess.post(
-                url,
-                headers=headers,
-                json=payload,
-                timeout=timeout,
-                stream=True,
-            )
+            return sess.post(url, headers=headers, json=payload, timeout=timeout, stream=True)
 
         sess = get_session()
         try:
@@ -3146,10 +3084,7 @@ def main(page: ft.Page):
         if (
             chat_history
             and chat_history[-1].get("role") == "model"
-            and any(
-                "network hang ho gaya" in str(p.get("text", ""))
-                for p in chat_history[-1].get("parts", [])
-            )
+            and any("network hang ho gaya" in str(p.get("text", "")) for p in chat_history[-1].get("parts", []))
         ):
             chat_history.pop()
             save_history(sanitize_history_entries(chat_history))
@@ -3205,9 +3140,7 @@ def main(page: ft.Page):
                 _prepare_user_parts, user_text, batch_attachments, lens_key
             )
             if prep_err or not user_parts:
-                finish_with_text(
-                    prep_err or "Attachment read nahi ho paya bhai!", is_error=True
-                )
+                finish_with_text(prep_err or "Attachment read nahi ho paya bhai!", is_error=True)
                 stop_event.set()
                 stream_control["active"] = False
                 stream_control["cancel_event"] = None
@@ -3370,13 +3303,7 @@ def main(page: ft.Page):
                 )
                 reply_idx = len(chat_history) - 1
                 save_history(sanitize_history_entries(chat_history))
-                finish_with_text(
-                    clean_reply,
-                    reply_ts,
-                    msg_index=reply_idx,
-                    is_cid=use_cid,
-                    is_error=False,
-                )
+                finish_with_text(clean_reply, reply_ts, msg_index=reply_idx, is_cid=use_cid, is_error=False)
                 success = True
                 break
             except Exception as ex:
@@ -3446,7 +3373,7 @@ def main(page: ft.Page):
         if chat_search_state["open"] or chat_search_state["query"] or chat_search_state["starred_only"]:
             chat_search_state["query"] = ""
             chat_search_state["starred_only"] = False
-            starred_filter_btn.icon_color = ft.Colors.ON_SURFACE_VARIANT
+            starred_filter_btn.icon_color = TEXT_MUTED
             chat_search_state["match_keys"] = []
             chat_search_state["current_idx"] = -1
             chat_search_field.value = ""
@@ -3540,6 +3467,7 @@ def main(page: ft.Page):
     sync_draft_queue_bar()
     sync_selection_actions()
     sync_header_state()
+
     starter_items = [
         *get_contextual_starters(),
         ("Random Ping", trigger_manual_random_ping),
@@ -3548,9 +3476,9 @@ def main(page: ft.Page):
     vibe_row.controls = [
         ft.Container(
             padding=ft.Padding(left=11, right=11, top=6, bottom=6),
-            border_radius=16,
-            bgcolor=ft.Colors.SURFACE_CONTAINER,
-            border=ft.Border.all(1, ft.Colors.with_opacity(0.09, ft.Colors.OUTLINE)),
+            border_radius=14,
+            bgcolor=BG_SURFACE,
+            border=ft.Border.all(1, BORDER_SUBTLE),
             on_click=(
                 v_prompt
                 if callable(v_prompt)
@@ -3559,7 +3487,7 @@ def main(page: ft.Page):
             content=ft.Text(
                 f"🎲 {v_label}" if v_label == "Random Ping" else (f"💤 {v_label}" if v_label == "Snooze 2h" else v_label),
                 size=11.5,
-                color=ft.Colors.PRIMARY if callable(v_prompt) else ft.Colors.ON_SURFACE,
+                color=ACCENT_CYAN if callable(v_prompt) else TEXT_PRIMARY,
                 weight=ft.FontWeight.W_600 if callable(v_prompt) else ft.FontWeight.NORMAL,
             ),
         )
@@ -3568,19 +3496,19 @@ def main(page: ft.Page):
     cid_drawer_btn.on_click = toggle_cid_mode
 
     def _drawer_tile(icon, label: str, on_click, tint=None):
-        fg = tint or ft.Colors.PRIMARY
+        fg = tint or ACCENT_CYAN
         return ft.Container(
             padding=ft.Padding(left=12, right=12, top=8, bottom=8),
             border_radius=12,
-            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
-            border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE)),
+            bgcolor=BG_SURFACE_ALT,
+            border=ft.Border.all(1, BORDER_SUBTLE),
             on_click=on_click,
             content=ft.Row(
                 spacing=6,
                 tight=True,
                 controls=[
                     ft.Icon(icon=icon, size=18, color=fg),
-                    ft.Text(label, size=12, weight=ft.FontWeight.W_500),
+                    ft.Text(label, size=12, weight=ft.FontWeight.W_500, color=TEXT_PRIMARY),
                 ],
             ),
         )
@@ -3589,8 +3517,8 @@ def main(page: ft.Page):
         visible=False,
         padding=8,
         border_radius=14,
-        bgcolor=ft.Colors.SURFACE_CONTAINER,
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)),
+        bgcolor=BG_SURFACE,
+        border=ft.Border.all(1, BORDER_SUBTLE),
         content=ft.Row(
             spacing=8,
             scroll=ft.ScrollMode.AUTO,
@@ -3601,13 +3529,13 @@ def main(page: ft.Page):
                     ft.Icons.AUTO_AWESOME_ROUNDED,
                     "Draw Scene",
                     lambda e: generate_mood_scene_action(),
-                    tint=ft.Colors.CYAN,
+                    tint=ACCENT_CYAN,
                 ),
                 _drawer_tile(
                     ft.Icons.SEARCH_ROUNDED,
                     "CID Mode",
                     toggle_cid_mode,
-                    tint=ft.Colors.AMBER,
+                    tint=ACCENT_AMBER,
                 ),
             ],
         ),
@@ -3623,14 +3551,29 @@ def main(page: ft.Page):
     render_saved_chat()
     sync_composer_controls()
 
-    input_bar = ft.Container(
-        padding=ft.Padding(left=8, right=8, top=6, bottom=10),
-        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
-        border=ft.Border.only(
-            top=ft.BorderSide(1, ft.Colors.with_opacity(0.08, ft.Colors.OUTLINE))
+    composer_pill = ft.Container(
+        padding=ft.Padding(left=4, right=6, top=2, bottom=2),
+        border_radius=26,
+        bgcolor=BG_SURFACE,
+        border=ft.Border.all(1, BORDER_SUBTLE),
+        content=ft.Row(
+            spacing=2,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                plus_btn,
+                user_input,
+                mic_inline_btn,
+                send_btn,
+            ],
         ),
+    )
+
+    input_bar = ft.Container(
+        padding=ft.Padding(left=10, right=10, top=8, bottom=12),
+        bgcolor=BG_CHROME,
+        border=ft.Border.only(top=ft.BorderSide(1, BORDER_SUBTLE)),
         content=ft.Column(
-            spacing=6,
+            spacing=7,
             tight=True,
             controls=[
                 telemetry_hud.container,
@@ -3641,16 +3584,7 @@ def main(page: ft.Page):
                 vibe_row,
                 attach_drawer,
                 preview_bar,
-                ft.Row(
-                    spacing=2,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    controls=[
-                        plus_btn,
-                        user_input,
-                        mic_inline_btn,
-                        send_btn,
-                    ],
-                ),
+                composer_pill,
             ],
         ),
     )
