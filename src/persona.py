@@ -4,7 +4,7 @@ import random
 import re
 from datetime import date, datetime
 
-APP_VERSION = "20.2.0"
+APP_VERSION = "20.2.1"
 BACKUP_SCHEMA_VERSION = 21
 
 BIRTH_DATE = date(1999, 2, 25)

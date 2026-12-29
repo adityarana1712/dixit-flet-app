@@ -349,6 +349,30 @@ def summarize_draft_queue(
     }
 
 
+def build_starred_highlights_markdown(history: list, starred_indices: set[int] | list[int]) -> str:
+    """Formats starred messages into a compact Markdown digest for quick review/export."""
+    star_set = {int(i) for i in (starred_indices or ()) if isinstance(i, int) and i >= 0}
+    lines = ["# Dixit Starred Highlights", ""]
+    count = 0
+    for idx, msg in enumerate(history or []):
+        if idx not in star_set or not isinstance(msg, dict):
+            continue
+        who = "You" if msg.get("role") == "user" else "Dikshu"
+        body = " ".join(
+            repair_mojibake(str(p.get("text", "")))
+            for p in msg.get("parts", [])
+            if isinstance(p, dict) and "text" in p
+        ).strip()
+        if not body:
+            continue
+        count += 1
+        meta = f" ({msg.get('date', '')} {msg.get('timestamp', '')})".strip()
+        lines.append(f"- **{who}**{meta}: {body}")
+    if count == 0:
+        lines.append("_No starred messages yet._")
+    return "\n".join(lines).strip()
+
+
 # === STORAGE SECTION 4: BACKUP, TRANSCRIPT EXPORT, STATS & MEDIA FILES ===
 def audit_memory_vault(
     memories: list[str],

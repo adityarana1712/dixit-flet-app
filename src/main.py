@@ -43,6 +43,7 @@ from storage import (
     archive_deleted_messages,
     audit_memory_vault,
     build_memory_vault_digest,
+    build_starred_highlights_markdown,
     cleanup_voice_recordings,
     compute_session_stats,
     detect_memory_suggestion,
@@ -1126,7 +1127,7 @@ def main(page: ft.Page):
         memory_dialog.open = True
         page.update()
 
-    # --- Transcript Export Dialog + Session Snapshot Card ---
+    # --- Transcript Export Dialog + Session Snapshot Card + Starred Digest ---
     snapshot_row = ft.Row(alignment=ft.MainAxisAlignment.SPACE_AROUND, controls=[])
     session_snapshot_card = ft.Container(
         padding=10,
@@ -1154,6 +1155,9 @@ def main(page: ft.Page):
     def copy_transcript(e=None):
         copy_to_clipboard(transcript_field.value or "")
 
+    def copy_starred_highlights(e=None):
+        copy_to_clipboard(build_starred_highlights_markdown(chat_history, starred_indices))
+
     def save_transcript_file_action(e=None):
         if not chat_history:
             show_snack("Export karne ke liye abhi koi chat nahi hai bhai.")
@@ -1178,6 +1182,7 @@ def main(page: ft.Page):
         ),
         actions=[
             ft.TextButton("Close", on_click=close_transcript_dialog),
+            ft.TextButton("Copy ⭐", on_click=copy_starred_highlights),
             ft.TextButton("Save .md", on_click=save_transcript_file_action),
             ft.Button("Copy All", on_click=copy_transcript),
         ],
