@@ -17,6 +17,8 @@ from media import (
     build_smart_context,
     encode_audio_file,
     encode_image_file,
+    encode_sight_frame_bytes,
+    encode_video_file,
     format_file_size,
     generate_mood_scene_image,
     validate_attachment_guardrails,
@@ -28,6 +30,7 @@ from persona import (
     apply_reply_lens,
     build_followup_suggestions,
     build_scene_caption_preset,
+    build_sight_prompt,
     current_date_iso,
     current_timestamp,
     detect_image_request,
@@ -38,6 +41,7 @@ from persona import (
     get_dynamic_system_prompt,
     get_lens_generation_config,
     is_within_quiet_hours,
+    parse_sight_response,
 )
 from storage import (
     archive_deleted_messages,
@@ -67,6 +71,7 @@ from storage import (
     load_saved_device_key,
     load_starred_indices,
     mark_draft_attempt,
+    new_photo_capture_path,
     new_voice_note_path,
     peek_next_ready_draft,
     prune_duplicate_memories,
@@ -89,6 +94,24 @@ from storage import (
     summarize_draft_queue,
     summarize_memory_tags,
 )
+
+try:
+    import flet_camera as fc  # type: ignore
+except Exception:
+    fc = None
+
+try:
+    import flet_audio_recorder as far  # type: ignore
+except Exception:
+    far = None
+
+SIGHT_INTERVAL_SECONDS = 7
+CAMERA_JUDGE_PROMPTS: list[tuple[str, str]] = [
+    ("Live Sight", "Live camera mein jo dikh raha hai uska crisp Hinglish review de."),
+    ("Ideas Do", "Jo tu camera mein dekh raha hai uske basis par 2-3 practical ideas de."),
+    ("Outfit 1-10", "Bhai mera ye look/outfit 1 se 10 rate kar aur honest feedback de!"),
+    ("CID Scan", "CID mode mein is scene ko scan kar aur bata kya detail ya gadbad dikh rahi hai!"),
+]
 
 # Modern Obsidian & Cyan palette tokens
 BG_CANVAS = "#0B1120"
@@ -152,12 +175,7 @@ class StreamTelemetryHUD:
         self.first_chunk_ts: float | None = None
         self.char_count: int = 0
 
-        self.badge_text = ft.Text(
-            "",
-            size=10.5,
-            weight=ft.FontWeight.W_500,
-            color=TEXT_MUTED,
-        )
+        self.badge_text = ft.Text("", size=10.5, weight=ft.FontWeight.W_500, color=TEXT_MUTED)
         self.container = ft.Container(
             visible=False,
             padding=ft.Padding(left=10, right=10, top=4, bottom=4),
@@ -226,9 +244,7 @@ def make_user_bubble_gradient():
 
 
 def make_rich_or_plain_text(content: str, color, size: float = 14.5, selectable: bool = True):
-    has_markdown_syntax = any(
-        token in content for token in ("**", "##", "- ", "* ", "`")
-    )
+    has_markdown_syntax = any(token in content for token in ("**", "##", "- ", "* ", "`"))
     if has_markdown_syntax and hasattr(ft, "Markdown"):
         try:
             return ft.Markdown(
@@ -238,27 +254,77 @@ def make_rich_or_plain_text(content: str, color, size: float = 14.5, selectable:
             )
         except Exception:
             pass
-    return ft.Text(
-        content,
-        color=color,
-        size=size,
-        selectable=selectable,
-    )
+    return ft.Text(content, color=color, size=size, selectable=selectable)
 
 
-def speak_text_async(text: str):
+def speak_text_async(text: str, enabled: bool = True):
+    if not enabled:
+        return
+    clean = repair_mojibake((text or "").strip())
+    if not clean:
+        return
+
     def _worker():
         try:
             import pyttsx3  # type: ignore
 
             engine = pyttsx3.init()
             engine.setProperty("rate", 172)
-            engine.say(text)
+            engine.say(clean)
             engine.runAndWait()
         except Exception:
             pass
 
     threading.Thread(target=_worker, daemon=True).start()
+
+
+def _ask_gemini_single_turn(
+    api_key: str,
+    system_prompt: str,
+    parts: list[dict],
+    max_tokens: int = 240,
+    temperature: float = 0.75,
+) -> str:
+    headers = {"Content-Type": "application/json", "X-goog-api-key": api_key}
+    payload = {
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temperature},
+    }
+    sess = get_session()
+    last_err = ""
+    for model in MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            res = sess.post(url, headers=headers, json=payload, timeout=22)
+            if res.status_code in (429, 503):
+                last_err = f"{res.status_code}"
+                continue
+            if not res.ok:
+                last_err = f"{res.status_code}"
+                continue
+            data = res.json() or {}
+            cands = data.get("candidates") or []
+            if not cands:
+                continue
+            out = " ".join(
+                str(p.get("text", ""))
+                for p in (cands[0].get("content", {}).get("parts") or [])
+                if isinstance(p, dict) and p.get("text")
+            ).strip()
+            if out:
+                return repair_mojibake(out)
+        except Exception as ex:
+            last_err = str(ex)
+    raise RuntimeError(last_err or "Gemini vision call failed")
+
+
+def _resolve_audio_recorder_cls():
+    if far is not None and hasattr(far, "AudioRecorder"):
+        return far.AudioRecorder
+    if hasattr(ft, "AudioRecorder"):
+        return ft.AudioRecorder
+    return None
 
 
 # === MAIN SECTION 2: APP STATE, DIALOGS, MEMORY CONFLICT & DRAFT QUEUE ===
@@ -403,12 +469,7 @@ def main(page: ft.Page):
         border_radius=10,
         bgcolor=ft.Colors.with_opacity(0.18, ACCENT_AMBER),
         border=ft.Border.all(1, ft.Colors.with_opacity(0.55, ACCENT_AMBER)),
-        content=ft.Text(
-            "CID",
-            size=9.5,
-            weight=ft.FontWeight.BOLD,
-            color=ACCENT_AMBER,
-        ),
+        content=ft.Text("CID", size=9.5, weight=ft.FontWeight.BOLD, color=ACCENT_AMBER),
     )
 
     def sync_header_state(custom_subtitle: str | None = None):
@@ -1688,7 +1749,7 @@ def main(page: ft.Page):
                     icon_color=ft.Colors.with_opacity(0.65, fg_color),
                     tooltip="Listen aloud",
                     style=ft.ButtonStyle(padding=0, visual_density=ft.VisualDensity.COMPACT),
-                    on_click=lambda e, t=speak_text: speak_text_async(t),
+                    on_click=lambda e, t=speak_text: speak_text_async(t, enabled=True),
                 )
             )
 
@@ -2751,12 +2812,13 @@ def main(page: ft.Page):
     page.services.append(file_picker)
 
     audio_recorder = None
-    try:
-        if hasattr(ft, "AudioRecorder"):
-            audio_recorder = ft.AudioRecorder()
+    audio_recorder_cls = _resolve_audio_recorder_cls()
+    if audio_recorder_cls is not None:
+        try:
+            audio_recorder = audio_recorder_cls()
             page.services.append(audio_recorder)
-    except Exception:
-        audio_recorder = None
+        except Exception:
+            audio_recorder = None
 
     def _add_picked_files(files, kind: str):
         if not files:
@@ -2979,6 +3041,14 @@ def main(page: ft.Page):
         img_items = [a for a in batch_attachments if a["kind"] == "image" and a.get("path")]
         doc_items = [a for a in batch_attachments if a["kind"] == "doc" and a.get("path")]
         aud_items = [a for a in batch_attachments if a["kind"] == "audio" and a.get("path")]
+        vid_items = [a for a in batch_attachments if a["kind"] == "video" and a.get("path")]
+
+        for vid in vid_items:
+            try:
+                mime_type, b64_data = encode_video_file(vid["path"])
+                user_parts.append({"inline_data": {"mime_type": mime_type, "data": b64_data}})
+            except Exception as ex:
+                return None, f"`{vid.get('name', 'Video')}` read nahi ho payi bhai! ({ex})"
 
         for img in img_items:
             try:
@@ -3010,6 +3080,8 @@ def main(page: ft.Page):
             default_prompt = f"In {len(img_items)} photos ko judge kar aur apna honest reaction de!"
         elif len(img_items) == 1:
             default_prompt = "Is photo ko judge kar aur apna honest reaction de!"
+        elif vid_items:
+            default_prompt = "Is video ko dekh kar bhai jaise Hinglish mein judge kar aur reaction de!"
         elif len(doc_items) > 1:
             names_preview = ", ".join(d.get("name", "file") for d in doc_items[:5])
             default_prompt = (
@@ -3522,6 +3594,409 @@ def main(page: ft.Page):
             ),
         )
 
+    # --- Camera / Live Sight Overlay (defined BEFORE attach_drawer to avoid UnboundLocalError) ---
+    sight_state = {
+        "open": False,
+        "initialized": False,
+        "active": False,
+        "voice": True,
+        "busy": False,
+        "talking": False,
+        "talk_path": None,
+        "cam_index": 0,
+        "cameras": [],
+        "selected_prompt": CAMERA_JUDGE_PROMPTS[0][1],
+        "last_spoken": "",
+        "stop_event": None,
+    }
+
+    sight_status_text = ft.Text("Eyes idle", size=11.5, weight=ft.FontWeight.W_600, color=TEXT_MUTED)
+    sight_caption_text = ft.Text(
+        "Tap Live Sight so Dixit can see & narrate in Hinglish, or tap Talk to ask for ideas.",
+        size=12.5,
+        color=TEXT_PRIMARY,
+        max_lines=3,
+        overflow=ft.TextOverflow.ELLIPSIS,
+    )
+    _plat_name = str(getattr(page, "platform", "") or "").lower()
+    _is_mobile_or_web = any(k in _plat_name for k in ("android", "ios", "web"))
+    cam_control = fc.Camera(expand=True) if (fc is not None and _is_mobile_or_web) else None
+    sight_prompt_row = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO, controls=[])
+
+    def _resolve_camera_resolution_preset():
+        if fc is None or not hasattr(fc, "CameraResolutionPreset"):
+            return None
+        rp = fc.CameraResolutionPreset
+        return (
+            getattr(rp, "MEDIUM", None)
+            or getattr(rp, "medium", None)
+            or getattr(rp, "HIGH", None)
+            or getattr(rp, "high", None)
+            or getattr(rp, "LOW", None)
+            or getattr(rp, "low", None)
+        )
+
+    async def _init_camera_control(cam_desc):
+        if cam_control is None:
+            return
+        preset = _resolve_camera_resolution_preset()
+        try:
+            if preset is not None:
+                await cam_control.initialize(
+                    description=cam_desc,
+                    resolution_preset=preset,
+                    enable_audio=False,
+                )
+            else:
+                await cam_control.initialize(cam_desc, None, False)
+        except TypeError:
+            await cam_control.initialize(cam_desc, preset, False)
+
+    def _store_sight_memory(note: str) -> None:
+        clean_note = repair_mojibake((note or "").strip())
+        if not clean_note:
+            return
+        tagged = format_tagged_memory(clean_note, tag="sight")
+        if tagged and tagged not in memories and find_conflicting_memory(tagged, memories) is None:
+            memories.insert(0, tagged)
+            del memories[MAX_MEMORIES:]
+            save_memories(memories)
+            sync_memory_vault_health()
+
+    def _narrate_hinglish(text: str) -> None:
+        clean = repair_mojibake((text or "").strip())
+        if not clean or not sight_state["voice"]:
+            return
+        if clean == sight_state["last_spoken"]:
+            return
+        sight_state["last_spoken"] = clean
+        speak_text_async(clean, enabled=True)
+
+    def refresh_sight_prompt_chips():
+        sight_prompt_row.controls.clear()
+        for label, prompt in CAMERA_JUDGE_PROMPTS:
+            selected = sight_state["selected_prompt"] == prompt
+            sight_prompt_row.controls.append(
+                ft.Container(
+                    padding=ft.Padding(left=11, right=11, top=5, bottom=5),
+                    border_radius=14,
+                    bgcolor=ft.Colors.with_opacity(0.22, ACCENT_CYAN) if selected else BG_SURFACE_ALT,
+                    border=ft.Border.all(1, ACCENT_CYAN if selected else BORDER_SUBTLE),
+                    on_click=lambda e, p=prompt: (
+                        sight_state.__setitem__("selected_prompt", p),
+                        refresh_sight_prompt_chips(),
+                        page.update(),
+                    ),
+                    content=ft.Text(label, size=11, color=ACCENT_CYAN if selected else TEXT_PRIMARY),
+                )
+            )
+
+    def _stop_sight_loop():
+        ev = sight_state.get("stop_event")
+        if ev is not None:
+            ev.set()
+            sight_state["stop_event"] = None
+        sight_state["active"] = False
+        sight_toggle_btn.text = "Live Sight"
+
+    async def _run_live_sight_loop(stop_ev: threading.Event):
+        api_key = load_api_key()
+        while not stop_ev.is_set() and sight_state["open"] and sight_state["active"]:
+            if not sight_state["busy"] and cam_control is not None and sight_state["initialized"]:
+                sight_state["busy"] = True
+                try:
+                    raw_frame = await cam_control.take_picture()
+                    if raw_frame and api_key:
+                        mime_type, b64_img = await asyncio.to_thread(encode_sight_frame_bytes, raw_frame)
+                        sys_prompt = get_dynamic_system_prompt(
+                            memories,
+                            cid_mode=cid_mode_state["active"],
+                            query_hint="live sight camera",
+                            archived_memories=archived_recall,
+                        )
+                        parts = [
+                            {"inline_data": {"mime_type": mime_type, "data": b64_img}},
+                            {"text": build_sight_prompt(sight_state["selected_prompt"])},
+                        ]
+                        raw_reply = await asyncio.to_thread(
+                            _ask_gemini_single_turn,
+                            api_key,
+                            sys_prompt,
+                            parts,
+                            200,
+                            0.75,
+                        )
+                        spoken, mem_note = parse_sight_response(raw_reply)
+                        sight_caption_text.value = spoken or "Dekh raha hoon..."
+                        sight_status_text.value = f"Live Sight • {SIGHT_INTERVAL_SECONDS}s"
+                        _store_sight_memory(mem_note)
+                        _narrate_hinglish(spoken)
+                        page.update()
+                    elif not api_key:
+                        sight_status_text.value = "Set Gemini API Key for Live Sight"
+                        page.update()
+                except Exception as ex:
+                    sight_status_text.value = f"Sight retry: {ex}"
+                    page.update()
+                finally:
+                    sight_state["busy"] = False
+            await asyncio.sleep(SIGHT_INTERVAL_SECONDS)
+
+    def close_camera_overlay(e=None):
+        _stop_sight_loop()
+        sight_state["open"] = False
+        sight_state["talking"] = False
+        camera_overlay.visible = False
+        sync_header_state()
+        page.update()
+
+    async def open_camera_overlay(e=None):
+        close_drawer_if_open()
+        if cam_control is None:
+            show_snack(
+                "Live Sight camera Android/iOS/Web ke liye hai — APK build se test kar bhai.",
+                duration=2800,
+            )
+            return
+        refresh_sight_prompt_chips()
+        sight_status_text.value = "Opening eyes..."
+        camera_overlay.visible = True
+        sight_state["open"] = True
+        page.update()
+        try:
+            cams = await cam_control.get_available_cameras()
+            sight_state["cameras"] = cams or []
+            if not cams:
+                sight_status_text.value = "No camera found."
+                page.update()
+                return
+            chosen = cams[sight_state["cam_index"] % len(cams)]
+            await _init_camera_control(chosen)
+            sight_state["initialized"] = True
+            sight_status_text.value = "Ready — tap Live Sight or Talk"
+            page.update()
+        except Exception as ex:
+            sight_status_text.value = f"Camera error: {ex}"
+            page.update()
+
+    async def switch_sight_camera(e=None):
+        if not sight_state["cameras"] or cam_control is None:
+            return
+        sight_state["cam_index"] = (sight_state["cam_index"] + 1) % len(sight_state["cameras"])
+        chosen = sight_state["cameras"][sight_state["cam_index"]]
+        try:
+            await _init_camera_control(chosen)
+            sight_status_text.value = "Camera switched"
+            page.update()
+        except Exception as ex:
+            show_snack(f"Switch failed: {ex}")
+
+    async def toggle_live_sight(e=None):
+        if not sight_state["initialized"] or cam_control is None:
+            sight_status_text.value = "Camera not ready — check error above"
+            page.update()
+            return
+        if not sight_state["active"]:
+            stop_ev = threading.Event()
+            sight_state["active"] = True
+            sight_state["stop_event"] = stop_ev
+            sight_toggle_btn.text = "Pause Eyes"
+            sight_status_text.value = "Live Sight ON"
+            page.run_task(_run_live_sight_loop, stop_ev)
+        else:
+            _stop_sight_loop()
+            sight_status_text.value = "Eyes paused"
+        page.update()
+
+    def toggle_sight_voice(e=None):
+        sight_state["voice"] = not sight_state["voice"]
+        sight_voice_btn.icon = (
+            ft.Icons.VOLUME_UP_ROUNDED if sight_state["voice"] else ft.Icons.VOLUME_OFF_ROUNDED
+        )
+        show_snack("Hinglish narration ON" if sight_state["voice"] else "Narration muted")
+        page.update()
+
+    async def capture_and_judge_photo(e=None):
+        if cam_control is None or not sight_state["initialized"]:
+            sight_status_text.value = "Camera not ready — cannot snap"
+            page.update()
+            return
+        try:
+            data = await cam_control.take_picture()
+            if not data:
+                show_snack("Snapshot empty thi bhai.")
+                return
+            out_path = new_photo_capture_path()
+            with open(out_path, "wb") as fh:
+                fh.write(data)
+            close_camera_overlay()
+            attachments.clear()
+            attachments.append({"kind": "image", "path": out_path, "name": os.path.basename(out_path)})
+            refresh_preview_bar()
+            dispatch_send(override_text=sight_state["selected_prompt"])
+        except Exception as ex:
+            show_snack(f"Snapshot error: {ex}", duration=2400)
+
+    async def _ask_with_current_frame(prompt_text: str, audio_path: str | None = None):
+        api_key = load_api_key()
+        if not api_key:
+            sight_status_text.value = "Set Gemini API Key first"
+            page.update()
+            return
+        raw_frame = (
+            await cam_control.take_picture()
+            if (cam_control is not None and sight_state["initialized"])
+            else None
+        )
+        parts: list[dict] = []
+        if audio_path and os.path.exists(audio_path):
+            mime_aud, b64_aud = await asyncio.to_thread(encode_audio_file, audio_path)
+            parts.append({"inline_data": {"mime_type": mime_aud, "data": b64_aud}})
+        if raw_frame:
+            mime_img, b64_img = await asyncio.to_thread(encode_sight_frame_bytes, raw_frame)
+            parts.append({"inline_data": {"mime_type": mime_img, "data": b64_img}})
+        parts.append({"text": prompt_text})
+        sys_prompt = get_dynamic_system_prompt(
+            memories,
+            cid_mode=cid_mode_state["active"],
+            query_hint="voice camera talk",
+            archived_memories=archived_recall,
+        )
+        reply = await asyncio.to_thread(_ask_gemini_single_turn, api_key, sys_prompt, parts, 320, 0.8)
+        spoken, mem_note = parse_sight_response(reply)
+        sight_caption_text.value = spoken or reply
+        sight_status_text.value = "Replied"
+        _store_sight_memory(mem_note)
+        _narrate_hinglish(spoken or reply)
+
+    async def toggle_talk_while_seeing(e=None):
+        """Lets you speak a Hinglish question/idea request while Dixit sees the current frame, with text fallback."""
+        if audio_recorder is None:
+            fallback_prompt = (user_input.value or "").strip() or sight_state["selected_prompt"]
+            sight_status_text.value = "Mic unavailable — asking with current frame & prompt"
+            page.update()
+            try:
+                await _ask_with_current_frame(
+                    f"{fallback_prompt} End mein likh: MEMORY: <short note> agar kuch yaad rakhne layak ho."
+                )
+            except Exception as ex:
+                sight_status_text.value = f"Idea error: {ex}"
+            page.update()
+            return
+
+        if not sight_state["talking"]:
+            try:
+                rec_path = new_voice_note_path()
+                await audio_recorder.start_recording(output_path=rec_path)
+                sight_state["talking"] = True
+                sight_state["talk_path"] = rec_path
+                sight_talk_btn.text = "Send Voice"
+                sight_status_text.value = "Listening... bol bhai kya chahiye?"
+                page.update()
+            except Exception as ex:
+                sight_status_text.value = f"Mic start error: {ex}"
+                show_snack(f"Mic start error: {ex}")
+                page.update()
+        else:
+            sight_state["talking"] = False
+            sight_talk_btn.text = "Talk & Ask"
+            try:
+                saved = await audio_recorder.stop_recording()
+                audio_path = saved or sight_state.get("talk_path")
+                if audio_path and os.path.exists(audio_path):
+                    await _ask_with_current_frame(
+                        (
+                            "User ne audio mein jo pucha/bola hai uska jawab Hinglish mein de "
+                            "(aur agar camera frame dikh raha hai toh uske hisaab se practical ideas de). "
+                            "End mein zaroor likh: MEMORY: <short note> agar kuch yaad rakhne layak ho."
+                        ),
+                        audio_path=audio_path,
+                    )
+                else:
+                    sight_status_text.value = "Voice empty — try again"
+                page.update()
+            except Exception as ex:
+                sight_status_text.value = f"Talk error: {ex}"
+                page.update()
+
+    sight_toggle_btn = ft.FilledButton(
+        "Live Sight",
+        icon=ft.Icons.VISIBILITY_ROUNDED,
+        on_click=toggle_live_sight,
+    )
+    sight_talk_btn = ft.OutlinedButton(
+        "Talk & Ask",
+        icon=ft.Icons.MIC_ROUNDED,
+        on_click=toggle_talk_while_seeing,
+    )
+    sight_voice_btn = ft.IconButton(
+        icon=ft.Icons.VOLUME_UP_ROUNDED,
+        icon_color=ACCENT_CYAN,
+        tooltip="Toggle Hinglish audio narration",
+        on_click=toggle_sight_voice,
+    )
+
+    camera_overlay = ft.Container(
+        visible=False,
+        expand=True,
+        bgcolor="#000000",
+        padding=12,
+        content=ft.Column(
+            expand=True,
+            spacing=10,
+            controls=[
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.IconButton(icon=ft.Icons.CLOSE_ROUNDED, icon_color=TEXT_PRIMARY, on_click=close_camera_overlay),
+                        sight_status_text,
+                        ft.Row(
+                            spacing=0,
+                            tight=True,
+                            controls=[
+                                sight_voice_btn,
+                                ft.IconButton(
+                                    icon=ft.Icons.CAMERASWITCH_ROUNDED,
+                                    icon_color=ACCENT_CYAN,
+                                    on_click=switch_sight_camera,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                ft.Container(
+                    expand=True,
+                    border_radius=18,
+                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                    bgcolor=BG_CHROME,
+                    content=cam_control if cam_control is not None else ft.Container(),
+                ),
+                ft.Container(
+                    padding=10,
+                    border_radius=14,
+                    bgcolor=BG_SURFACE,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
+                    content=sight_caption_text,
+                ),
+                sight_prompt_row,
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_EVENLY,
+                    controls=[
+                        sight_toggle_btn,
+                        sight_talk_btn,
+                        ft.IconButton(
+                            icon=ft.Icons.CAMERA_ALT_ROUNDED,
+                            icon_size=28,
+                            icon_color=ACCENT_CYAN,
+                            tooltip="Snap photo & send to chat",
+                            on_click=capture_and_judge_photo,
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    )
+
     attach_drawer = ft.Container(
         visible=False,
         padding=8,
@@ -3534,6 +4009,12 @@ def main(page: ft.Page):
             controls=[
                 _drawer_tile(ft.Icons.ADD_PHOTO_ALTERNATE_ROUNDED, "Photos", pick_image),
                 _drawer_tile(ft.Icons.ATTACH_FILE_ROUNDED, "Docs", pick_document),
+                _drawer_tile(
+                    ft.Icons.PHOTO_CAMERA_ROUNDED,
+                    "Camera",
+                    lambda e: page.run_task(open_camera_overlay, e),
+                    tint=ACCENT_CYAN,
+                ),
                 _drawer_tile(
                     ft.Icons.AUTO_AWESOME_ROUNDED,
                     "Draw Scene",
@@ -3599,10 +4080,16 @@ def main(page: ft.Page):
     )
 
     page.add(
-        ft.Column(
+        ft.Stack(
             expand=True,
-            spacing=0,
-            controls=[chat_stage, input_bar],
+            controls=[
+                ft.Column(
+                    expand=True,
+                    spacing=0,
+                    controls=[chat_stage, input_bar],
+                ),
+                camera_overlay,
+            ],
         )
     )
     page.run_task(active_session_checkin_loop)

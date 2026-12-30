@@ -17,10 +17,12 @@ SUPPORTED_DOC_EXTENSIONS = [
 ]
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 SUPPORTED_AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".ogg"}
+SUPPORTED_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".3gp"}
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_DOC_BYTES = 8 * 1024 * 1024
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
+MAX_VIDEO_BYTES = 20 * 1024 * 1024
 
 MAX_CONTEXT_MESSAGES = 12
 MAX_CONTEXT_CHARS = 14000
@@ -65,6 +67,11 @@ def validate_attachment_guardrails(path: str, kind: str) -> tuple[bool, str | No
             return False, f"`{name}` unsupported audio format hai ({ext})."
         if size > MAX_AUDIO_BYTES:
             return False, f"`{name}` ({format_file_size(path)}) 10 MB voice note limit se badi hai."
+    elif kind == "video":
+        if ext and ext not in SUPPORTED_VIDEO_EXTS:
+            return False, f"`{name}` unsupported video format hai ({ext})."
+        if size > MAX_VIDEO_BYTES:
+            return False, f"`{name}` ({format_file_size(path)}) 20 MB video limit se badi hai."
     return True, None
 
 
@@ -111,6 +118,25 @@ def encode_audio_file(path: str) -> tuple[str, str]:
             ".aac": "audio/aac", ".ogg": "audio/ogg",
         }
         mime_type = mime_map.get(ext, "audio/wav")
+    with open(path, "rb") as fh:
+        raw_bytes = fh.read()
+    return mime_type, base64.b64encode(raw_bytes).decode("ascii")
+
+def encode_video_file(path: str) -> tuple[str, str]:
+    ok, err = validate_attachment_guardrails(path, "video")
+    if not ok:
+        raise ValueError(err or "Invalid video attachment")
+    mime_type, _ = mimetypes.guess_type(path)
+    if not mime_type:
+        ext = os.path.splitext(path.lower())[1]
+        mime_map = {
+            ".mp4": "video/mp4",
+            ".mov": "video/quicktime",
+            ".webm": "video/webm",
+            ".mkv": "video/x-matroska",
+            ".3gp": "video/3gpp",
+        }
+        mime_type = mime_map.get(ext, "video/mp4")
     with open(path, "rb") as fh:
         raw_bytes = fh.read()
     return mime_type, base64.b64encode(raw_bytes).decode("ascii")
@@ -340,6 +366,26 @@ def generate_mood_scene_image(
             pass
 
     return _render_procedural_landscape(out_path, prompt_text, palette)
+
+def encode_sight_frame_bytes(raw_bytes: bytes, max_dim: int = 800, quality: int = 72) -> tuple[str, str]:
+    """Compresses a raw camera frame in memory for fast Live Sight polling."""
+    if not raw_bytes:
+        raise ValueError("Empty camera frame")
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            w, h = img.size
+            if max(w, h) > max_dim:
+                scale = max_dim / float(max(w, h))
+                img = img.resize((int(w * scale), int(h * scale)))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality)
+            return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return "image/jpeg", base64.b64encode(raw_bytes).decode("ascii")
 
 
 # === MEDIA SECTION 3: SMART CONTEXT BUDGETING ===

@@ -529,6 +529,14 @@ def compute_session_stats(history: list, memories: list[str], starred_count: int
 
 def new_voice_note_path() -> str:
     return _storage_file(f"dixit_voice_{int(time.time() * 1000)}.wav")
+    
+
+def new_photo_capture_path() -> str:
+    return _storage_file(f"dixit_cam_{int(time.time() * 1000)}.jpg")
+
+
+def new_video_capture_path() -> str:
+    return _storage_file(f"dixit_vid_{int(time.time() * 1000)}.mp4")
 
 
 def prune_orphaned_scene_images(referenced_paths: set[str] | None = None, keep_latest: int = 12) -> int:

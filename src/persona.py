@@ -4,12 +4,12 @@ import random
 import re
 from datetime import date, datetime
 
-APP_VERSION = "20.2.2"
+APP_VERSION = "20.3.0"
 BACKUP_SCHEMA_VERSION = 21
 
 BIRTH_DATE = date(1999, 2, 25)
 MAX_MEMORIES = 20
-MEMORY_TAGS = ("exam", "prep", "routine", "general")
+MEMORY_TAGS = ("exam", "prep", "routine", "general", "sight")
 
 STARTER_GREETING = (
     "Aur Ashu! Kya scene hai bhai? Koi photo judge karwani hai, "
@@ -124,6 +124,27 @@ def build_scene_caption_preset(prompt_text: str, meta: str, lens_key: str = "Nor
         clean_prompt = clean_prompt[:69].rstrip() + "..."
     lens_tag = f" [{lens_key}]" if lens_key and lens_key != "Normal" else ""
     return f"Ye le bhai - {meta}{lens_tag} - \"{clean_prompt}\""
+
+
+def build_sight_prompt(focus_prompt: str = "") -> str:
+    focus = f" User focus: {focus_prompt.strip()}." if (focus_prompt or "").strip() else ""
+    return (
+        "You are Dixit (Dikshu) seeing through the user's live camera. "
+        "Narrate what you see in 1-2 short, natural Hinglish sentences (under 28 words, plain text, no markdown). "
+        "If there is a useful real-world detail worth remembering (place, desk gear, book, outfit, sign, idea), "
+        "append one final line: MEMORY: <short factual note>."
+        f"{focus}"
+    )
+
+
+def parse_sight_response(raw_text: str) -> tuple[str, str]:
+    text = (raw_text or "").strip()
+    if not text:
+        return "", ""
+    if "MEMORY:" not in text:
+        return text.strip(), ""
+    spoken, memory_part = text.split("MEMORY:", 1)
+    return spoken.strip(), memory_part.splitlines()[0].strip()
 
 
 # === PERSONA SECTION 2: TIME, AGE, STARTERS, FOLLOW-UPS & RANDOM CHECK-INS ===
@@ -307,6 +328,7 @@ def get_dynamic_system_prompt(
         f"Today's date is {today_str}, so you are currently {age} years old. "
         "Speak in natural, witty, grounded Hinglish (Hindi written in Roman script mixed with everyday English) "
         "like a real supportive brother/cousin - never robotic, preachy, or overly formal. "
+        "When the user asks for ideas, give 2-3 sharp practical options. "
         "Always finish every sentence, bullet, and checklist point completely - never cut off mid-word or mid-thought."
     )
     if cid_mode:
