@@ -122,6 +122,7 @@ def encode_audio_file(path: str) -> tuple[str, str]:
         raw_bytes = fh.read()
     return mime_type, base64.b64encode(raw_bytes).decode("ascii")
 
+
 def encode_video_file(path: str) -> tuple[str, str]:
     ok, err = validate_attachment_guardrails(path, "video")
     if not ok:
@@ -367,6 +368,7 @@ def generate_mood_scene_image(
 
     return _render_procedural_landscape(out_path, prompt_text, palette)
 
+
 def encode_sight_frame_bytes(raw_bytes: bytes, max_dim: int = 800, quality: int = 72) -> tuple[str, str]:
     """Compresses a raw camera frame in memory for fast Live Sight polling."""
     if not raw_bytes:
@@ -440,3 +442,24 @@ def build_smart_context(
         used_chars += w
     selected_rev.reverse()
     return selected_rev
+
+
+async def synthesize_hinglish_mp3(
+    text: str,
+    out_path: str,
+    voice: str = "hi-IN-MadhurNeural",
+    rate: str = "+5%",
+) -> str:
+    """Generates a free neural Hindi/Hinglish MP3 via edge-tts and overwrites out_path."""
+    clean = (text or "").strip()
+    if not clean:
+        return ""
+    try:
+        import edge_tts  # type: ignore
+    except Exception:
+        return ""
+
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    communicate = edge_tts.Communicate(clean, voice=voice, rate=rate)
+    await communicate.save(out_path)
+    return out_path if (os.path.exists(out_path) and os.path.getsize(out_path) > 0) else ""

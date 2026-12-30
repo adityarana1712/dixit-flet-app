@@ -21,6 +21,7 @@ from media import (
     encode_video_file,
     format_file_size,
     generate_mood_scene_image,
+    synthesize_hinglish_mp3,
     validate_attachment_guardrails,
 )
 from persona import (
@@ -99,6 +100,11 @@ try:
     import flet_camera as fc  # type: ignore
 except Exception:
     fc = None
+
+try:
+    import flet_audio as fta  # type: ignore
+except Exception:
+    fta = None
 
 try:
     import flet_audio_recorder as far  # type: ignore
@@ -3607,6 +3613,7 @@ def main(page: ft.Page):
         "cameras": [],
         "selected_prompt": CAMERA_JUDGE_PROMPTS[0][1],
         "last_spoken": "",
+        "speaking": False,
         "stop_event": None,
     }
 
@@ -3622,6 +3629,13 @@ def main(page: ft.Page):
     _is_mobile_or_web = any(k in _plat_name for k in ("android", "ios", "web"))
     cam_control = fc.Camera(expand=True) if (fc is not None and _is_mobile_or_web) else None
     sight_prompt_row = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO, controls=[])
+    sight_audio_player = None
+    if fta is not None and hasattr(fta, "Audio"):
+        try:
+            sight_audio_player = fta.Audio(src="", autoplay=False)
+            page.services.append(sight_audio_player)
+        except Exception:
+            sight_audio_player = None
 
     def _resolve_camera_resolution_preset():
         if fc is None or not hasattr(fc, "CameraResolutionPreset"):
@@ -3730,7 +3744,35 @@ def main(page: ft.Page):
                         sight_caption_text.value = spoken or "Dekh raha hoon..."
                         sight_status_text.value = f"Live Sight • {SIGHT_INTERVAL_SECONDS}s"
                         _store_sight_memory(mem_note)
-                        _narrate_hinglish(spoken)
+                        if (
+                            sight_state["voice"]
+                            and spoken
+                            and spoken != sight_state["last_spoken"]
+                            and not sight_state.get("speaking")
+                        ):
+                            sight_state["speaking"] = True
+                            sight_state["last_spoken"] = spoken
+                            try:
+                                mp3_path = os.path.join(get_app_storage_dir(), "live_sight.mp3")
+                                saved_mp3 = await synthesize_hinglish_mp3(
+                                    spoken,
+                                    mp3_path,
+                                    voice="hi-IN-MadhurNeural",
+                                    rate="+5%",
+                                )
+                                if saved_mp3 and sight_audio_player is not None:
+                                    sight_audio_player.src = saved_mp3
+                                    try:
+                                        await sight_audio_player.release()
+                                    except Exception:
+                                        pass
+                                    await sight_audio_player.play()
+                                else:
+                                    _narrate_hinglish(spoken)
+                            except Exception:
+                                _narrate_hinglish(spoken)
+                            finally:
+                                sight_state["speaking"] = False
                         page.update()
                     elif not api_key:
                         sight_status_text.value = "Set Gemini API Key for Live Sight"

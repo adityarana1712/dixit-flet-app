@@ -1,13 +1,15 @@
 [project]
 name = "dixit"
-version = "20.3.0"
+version = "20.4.0"
 description = "Dixit (Dikshu) — Modular conversational companion app built with Python, Flet, and Gemini SSE."
 requires-python = ">=3.11"
 dependencies = [
-    "flet",
-    "flet-camera",
+    "flet==1.2.2",
+    "flet-camera==1.2.2",
+    "flet-audio",
+    "edge-tts",
     "requests",
-    "pillow",
+    "Pillow",
 ]
 
 [tool.flet]
@@ -18,8 +20,8 @@ copyright = "Copyright (c) 2026 Aditya Rana"
 permissions = ["camera", "microphone"]
 
 [tool.flet.android]
-version_code = 24
-version_name = "20.3.0"
+version_code = 26
+version_name = "20.4.0"
 
 [tool.flet.android.permission]
 "android.permission.CAMERA" = true
