@@ -569,6 +569,21 @@ def cleanup_voice_recordings() -> None:
     except Exception:
         pass
 
+def summarize_memory_tags(memories: list[str], default_tag: str = "general") -> dict[str, int]:
+    """Counts saved memory entries by their leading [tag] prefix."""
+    counts: dict[str, int] = {}
+    for raw in memories or []:
+        text = repair_mojibake(str(raw or "")).strip()
+        if not text:
+            continue
+        tag = default_tag
+        if text.startswith("[") and "]" in text:
+            candidate = text[1 : text.index("]")].strip().lower()
+            if candidate:
+                tag = candidate
+        counts[tag] = counts.get(tag, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
 
 # === STORAGE SECTION 5: RANDOM CHECK-IN COOLDOWN, SNOOZE & FOCUS MODE STATE ===
 def load_last_checkin_ts() -> float:

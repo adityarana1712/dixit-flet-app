@@ -87,6 +87,7 @@ from storage import (
     save_transcript_markdown_file,
     snooze_checkins_for,
     summarize_draft_queue,
+    summarize_memory_tags,
 )
 
 # Modern Obsidian & Cyan palette tokens
@@ -713,6 +714,9 @@ def main(page: ft.Page):
 
     def sync_memory_vault_health() -> None:
         digest = build_memory_vault_digest(memories, max_memories=MAX_MEMORIES)
+        tag_counts = summarize_memory_tags(memories)
+        tag_summary = " ".join(f"[{k}:{v}]" for k, v in list(tag_counts.items())[:4])
+        suffix = f" • {tag_summary}" if tag_summary else ""
         health = digest["health"]
         if health == "needs_trim":
             vault_health_text.color = ACCENT_AMBER
@@ -720,7 +724,7 @@ def main(page: ft.Page):
             vault_health_text.color = ACCENT_GREEN
         else:
             vault_health_text.color = TEXT_MUTED
-        vault_health_text.value = f"Vault: {digest['summary']} • {health}"
+        vault_health_text.value = f"Vault: {digest['summary']} • {health}{suffix}"
 
     edit_memory_index = {"idx": -1}
     edit_memory_field = ft.TextField(
