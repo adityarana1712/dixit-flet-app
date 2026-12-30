@@ -73,6 +73,7 @@ from storage import (
     load_starred_indices,
     mark_draft_attempt,
     new_photo_capture_path,
+    new_sight_audio_path,
     new_voice_note_path,
     peek_next_ready_draft,
     prune_duplicate_memories,
@@ -3753,7 +3754,7 @@ def main(page: ft.Page):
                             sight_state["speaking"] = True
                             sight_state["last_spoken"] = spoken
                             try:
-                                mp3_path = os.path.join(get_app_storage_dir(), "live_sight.mp3")
+                                mp3_path = new_sight_audio_path()
                                 saved_mp3 = await synthesize_hinglish_mp3(
                                     spoken,
                                     mp3_path,
@@ -3786,6 +3787,14 @@ def main(page: ft.Page):
 
     def close_camera_overlay(e=None):
         _stop_sight_loop()
+        if sight_audio_player is not None:
+            try:
+                if hasattr(sight_audio_player, "release"):
+                    page.run_task(sight_audio_player.release)
+                elif hasattr(sight_audio_player, "pause"):
+                    sight_audio_player.pause()
+            except Exception:
+                pass
         sight_state["open"] = False
         sight_state["talking"] = False
         camera_overlay.visible = False

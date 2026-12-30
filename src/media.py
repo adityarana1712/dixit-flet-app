@@ -6,6 +6,7 @@ import math
 import mimetypes
 import os
 import random
+import re
 import time
 
 import requests
@@ -451,7 +452,7 @@ async def synthesize_hinglish_mp3(
     rate: str = "+5%",
 ) -> str:
     """Generates a free neural Hindi/Hinglish MP3 via edge-tts and overwrites out_path."""
-    clean = (text or "").strip()
+    clean = re.sub(r"(?im)^memory:\s*.*$", "", (text or "")).strip()
     if not clean:
         return ""
     try:
@@ -459,7 +460,16 @@ async def synthesize_hinglish_mp3(
     except Exception:
         return ""
 
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    communicate = edge_tts.Communicate(clean, voice=voice, rate=rate)
-    await communicate.save(out_path)
+    parent = os.path.dirname(out_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    try:
+        communicate = edge_tts.Communicate(clean, voice=voice, rate=rate)
+        await communicate.save(out_path)
+    except Exception:
+        try:
+            if os.path.exists(out_path) and os.path.getsize(out_path) == 0:
+                os.remove(out_path)
+        except OSError:
+            pass
+        return ""
     return out_path if (os.path.exists(out_path) and os.path.getsize(out_path) > 0) else ""

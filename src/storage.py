@@ -529,7 +529,7 @@ def compute_session_stats(history: list, memories: list[str], starred_count: int
 
 def new_voice_note_path() -> str:
     return _storage_file(f"dixit_voice_{int(time.time() * 1000)}.wav")
-    
+
 
 def new_photo_capture_path() -> str:
     return _storage_file(f"dixit_cam_{int(time.time() * 1000)}.jpg")
@@ -537,6 +537,10 @@ def new_photo_capture_path() -> str:
 
 def new_video_capture_path() -> str:
     return _storage_file(f"dixit_vid_{int(time.time() * 1000)}.mp4")
+
+
+def new_sight_audio_path() -> str:
+    return _storage_file("live_sight.mp3")
 
 
 def prune_orphaned_scene_images(referenced_paths: set[str] | None = None, keep_latest: int = 12) -> int:
@@ -567,8 +571,10 @@ def cleanup_voice_recordings() -> None:
     try:
         storage_dir = get_app_storage_dir()
         for fname in os.listdir(storage_dir):
-            if (fname.startswith("dixit_voice_") and fname.endswith(".wav")) or (
-                fname.startswith("dixit_scene_") and fname.endswith(".png")
+            if (
+                (fname.startswith("dixit_voice_") and fname.endswith(".wav"))
+                or (fname.startswith("dixit_scene_") and fname.endswith(".png"))
+                or fname == "live_sight.mp3"
             ):
                 try:
                     os.remove(os.path.join(storage_dir, fname))
@@ -576,6 +582,7 @@ def cleanup_voice_recordings() -> None:
                     pass
     except Exception:
         pass
+
 
 def summarize_memory_tags(memories: list[str], default_tag: str = "general") -> dict[str, int]:
     """Counts saved memory entries by their leading [tag] prefix."""

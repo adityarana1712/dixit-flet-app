@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "flet==1.2.2",
     "flet-camera==1.2.2",
-    "flet-audio",
+    "flet-audio==1.2.2",
     "edge-tts",
     "requests",
     "Pillow",
