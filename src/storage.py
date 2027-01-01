@@ -325,7 +325,6 @@ def summarize_draft_queue(
     min_retry_gap_seconds: float = 15.0,
     now_epoch: float | None = None,
 ) -> dict[str, int]:
-    """Summarizes queued offline drafts and how many have cleared retry backoff."""
     now = time.time() if now_epoch is None else float(now_epoch)
     gap = max(0.0, float(min_retry_gap_seconds))
     total = 0
@@ -350,7 +349,6 @@ def summarize_draft_queue(
 
 
 def build_starred_highlights_markdown(history: list, starred_indices: set[int] | list[int]) -> str:
-    """Formats starred messages into a compact Markdown digest for quick review/export."""
     star_set = {int(i) for i in (starred_indices or ()) if isinstance(i, int) and i >= 0}
     lines = ["# Dixit Starred Highlights", ""]
     count = 0
@@ -378,7 +376,6 @@ def audit_memory_vault(
     memories: list[str],
     similarity_threshold: float = 0.72,
 ) -> dict[str, list]:
-    """Scans saved memories for near-duplicates and very short/low-signal notes."""
     short_indices: list[int] = []
     duplicate_pairs: list[tuple[int, int, str, str]] = []
     tokenized = [tokenize_relevance(m) for m in memories]
@@ -411,7 +408,6 @@ def prune_duplicate_memories(
     memories: list[str],
     similarity_threshold: float = 0.72,
 ) -> tuple[list[str], int]:
-    """Removes near-duplicate memory entries while keeping the first occurrence."""
     report = audit_memory_vault(memories, similarity_threshold=similarity_threshold)
     drop_indices = {j for _, j, _, _ in report["duplicate_pairs"]}
     if not drop_indices:
@@ -425,7 +421,6 @@ def prune_short_memories(
     similarity_threshold: float = 0.72,
     min_chars: int = 12,
 ) -> tuple[list[str], int]:
-    """Removes short/low-signal memory entries flagged by audit_memory_vault()."""
     report = audit_memory_vault(memories, similarity_threshold=similarity_threshold)
     short_indices = {
         idx
@@ -444,7 +439,6 @@ def build_memory_vault_digest(
     similarity_threshold: float = 0.72,
     min_chars: int = 12,
 ) -> dict:
-    """Returns a compact health summary for the Memory Vault UI and diagnostics."""
     report = audit_memory_vault(memories, similarity_threshold=similarity_threshold)
     total = len(memories)
     dup_count = len(report.get("duplicate_pairs", []))
@@ -543,6 +537,10 @@ def new_sight_audio_path() -> str:
     return _storage_file("live_sight.mp3")
 
 
+def new_live_turn_audio_path() -> str:
+    return _storage_file("live_call_turn.mp3")
+
+
 def prune_orphaned_scene_images(referenced_paths: set[str] | None = None, keep_latest: int = 12) -> int:
     removed = 0
     try:
@@ -567,25 +565,36 @@ def prune_orphaned_scene_images(referenced_paths: set[str] | None = None, keep_l
     return removed
 
 
-def cleanup_voice_recordings() -> None:
+def cleanup_voice_recordings(
+    referenced_paths: set[str] | list[str] | None = None,
+    include_scenes: bool = False,
+) -> int:
+    removed = 0
     try:
         storage_dir = get_app_storage_dir()
+        keep_set = {os.path.abspath(p) for p in (referenced_paths or ()) if p}
         for fname in os.listdir(storage_dir):
-            if (
-                (fname.startswith("dixit_voice_") and fname.endswith(".wav"))
-                or (fname.startswith("dixit_scene_") and fname.endswith(".png"))
-                or fname == "live_sight.mp3"
-            ):
+            full_path = os.path.join(storage_dir, fname)
+            if os.path.abspath(full_path) in keep_set:
+                continue
+            is_voice = fname.startswith("dixit_voice_") and fname.endswith(".wav")
+            is_live_audio = (fname.startswith("live_call_turn_") and fname.endswith(".mp3")) or fname in (
+                "live_sight.mp3",
+                "live_call_turn.mp3",
+            )
+            is_scene = include_scenes and fname.startswith("dixit_scene_") and fname.endswith(".png")
+            if is_voice or is_live_audio or is_scene:
                 try:
-                    os.remove(os.path.join(storage_dir, fname))
+                    os.remove(full_path)
+                    removed += 1
                 except OSError:
                     pass
     except Exception:
         pass
+    return removed
 
 
 def summarize_memory_tags(memories: list[str], default_tag: str = "general") -> dict[str, int]:
-    """Counts saved memory entries by their leading [tag] prefix."""
     counts: dict[str, int] = {}
     for raw in memories or []:
         text = repair_mojibake(str(raw or "")).strip()

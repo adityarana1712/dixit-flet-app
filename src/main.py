@@ -41,6 +41,7 @@ from persona import (
     get_contextual_starters,
     get_dynamic_system_prompt,
     get_lens_generation_config,
+    is_exit_command,
     is_within_quiet_hours,
     parse_sight_response,
 )
@@ -72,6 +73,7 @@ from storage import (
     load_saved_device_key,
     load_starred_indices,
     mark_draft_attempt,
+    new_live_turn_audio_path,
     new_photo_capture_path,
     new_sight_audio_path,
     new_voice_note_path,
@@ -113,6 +115,7 @@ except Exception:
     far = None
 
 SIGHT_INTERVAL_SECONDS = 7
+LIVE_TURN_LISTEN_SECONDS = 6
 CAMERA_JUDGE_PROMPTS: list[tuple[str, str]] = [
     ("Live Sight", "Live camera mein jo dikh raha hai uska crisp Hinglish review de."),
     ("Ideas Do", "Jo tu camera mein dekh raha hai uske basis par 2-3 practical ideas de."),
@@ -360,6 +363,12 @@ def main(page: ft.Page):
     stream_control = {"cancel_event": None, "active": False}
     drawer_state = {"open": False}
     scene_gen_state = {"busy": False}
+    live_call_state = {
+        "active": False,
+        "phase": "idle",  # idle | listening | thinking | speaking
+        "stop_event": None,
+        "task_running": False,
+    }
     chat_search_state = {
         "open": False,
         "query": "",
@@ -394,6 +403,20 @@ def main(page: ft.Page):
         clipboard_service = None
 
     user_gradient = make_user_bubble_gradient()
+
+    def _collect_referenced_audio_paths() -> set[str]:
+        refs: set[str] = set()
+        for item in attachments:
+            p = item.get("path")
+            if p:
+                refs.add(os.path.abspath(p))
+        for msg in chat_history:
+            if not isinstance(msg, dict):
+                continue
+            for part in msg.get("parts", []):
+                if isinstance(part, dict) and part.get("path"):
+                    refs.add(os.path.abspath(str(part["path"])))
+        return refs
 
     def show_snack(msg: str, duration: int = 1800):
         snack = ft.SnackBar(
@@ -484,6 +507,8 @@ def main(page: ft.Page):
         cid_badge.visible = is_cid
         if custom_subtitle:
             status_text.value = custom_subtitle
+        elif live_call_state["active"]:
+            status_text.value = f"Live Call • {live_call_state['phase']}"
         elif selection_state["active"]:
             status_text.value = f"Selected {len(selection_state['indices'])} • Recall kept"
         elif recording_state["active"]:
@@ -498,8 +523,8 @@ def main(page: ft.Page):
         else:
             status_text.value = get_ambient_status()
 
-        if recording_state["active"]:
-            presence_dot.bgcolor = ACCENT_RED
+        if recording_state["active"] or live_call_state["active"]:
+            presence_dot.bgcolor = ACCENT_RED if recording_state["active"] else ACCENT_CYAN
         elif quiet_mode_state["enabled"] or is_checkins_snoozed():
             presence_dot.bgcolor = TEXT_MUTED
         elif is_cid:
@@ -1364,6 +1389,336 @@ def main(page: ft.Page):
         save_draft_queue(draft_queue)
         sync_draft_queue_bar()
 
+    # --- Live Two-Way Conversation Bar + Exit Handler ---
+    live_call_status = ft.Text("Live voice idle", size=11.5, color=TEXT_PRIMARY, expand=True)
+    live_call_recordings_history: list[str] = []
+    live_call_player_ref: dict = {"player": None}
+    LIVE_CALL_RETENTION_LIMIT = 7
+
+    def _register_live_recording(path: str | None) -> None:
+        if not path:
+            return
+        if path not in live_call_recordings_history:
+            live_call_recordings_history.append(path)
+        while len(live_call_recordings_history) > LIVE_CALL_RETENTION_LIMIT:
+            oldest = live_call_recordings_history.pop(0)
+            try:
+                if oldest and os.path.exists(oldest):
+                    os.remove(oldest)
+            except OSError:
+                pass
+
+    def _cleanup_live_call_artifacts(clear_all: bool = False) -> None:
+        player = live_call_player_ref.get("player")
+        live_call_player_ref["player"] = None
+        if player is not None:
+            try:
+                if player in active_audio_players:
+                    active_audio_players.remove(player)
+            except Exception:
+                pass
+            try:
+                if player in page.services:
+                    page.services.remove(player)
+            except Exception:
+                pass
+
+        if clear_all:
+            for path in list(live_call_recordings_history):
+                try:
+                    if path and os.path.exists(path):
+                        os.remove(path)
+                except OSError:
+                    pass
+            live_call_recordings_history.clear()
+            try:
+                cleanup_voice_recordings(
+                    referenced_paths=_collect_referenced_audio_paths(),
+                    include_scenes=False,
+                )
+            except Exception:
+                pass
+
+    async def end_live_conversation(reason: str = "Conversation ended"):
+        live_call_state["active"] = False
+        live_call_state["phase"] = "idle"
+        ev = live_call_state.get("stop_event")
+        if ev is not None:
+            ev.set()
+            live_call_state["stop_event"] = None
+
+        stop_ev = stream_control.get("cancel_event")
+        if stop_ev is not None:
+            stop_ev.set()
+
+        _stop_recording_timer()
+        if recording_state["active"] and audio_recorder is not None:
+            try:
+                await audio_recorder.stop_recording()
+            except Exception:
+                pass
+        recording_state["active"] = False
+        recording_state["path"] = None
+        recording_state["seconds"] = 0
+        mic_inline_btn.icon = ft.Icons.MIC_ROUNDED
+        mic_inline_btn.icon_color = ACCENT_CYAN
+
+        stop_any_active_audio(reset_position=True)
+        active_turn_player = live_call_player_ref.get("player")
+        if active_turn_player is not None:
+            try:
+                if hasattr(active_turn_player, "release"):
+                    await active_turn_player.release()
+            except Exception:
+                pass
+        if sight_audio_player is not None:
+            try:
+                if hasattr(sight_audio_player, "release"):
+                    await sight_audio_player.release()
+                elif hasattr(sight_audio_player, "pause"):
+                    sight_audio_player.pause()
+            except Exception:
+                pass
+
+        # Keep chat_history & memories intact; clear unreferenced live-call recordings on exit
+        _cleanup_live_call_artifacts(clear_all=True)
+
+        live_call_bar.visible = False
+        set_inputs_enabled(True)
+        sync_live_call_ui()
+        sync_header_state(reason)
+        show_snack(f"{reason} 👋", duration=1600)
+        page.update()
+
+    async def _run_live_conversation_loop(stop_ev: threading.Event):
+        live_call_state["task_running"] = True
+        turn_count = 0
+        try:
+            while not stop_ev.is_set() and live_call_state["active"]:
+                api_key = load_api_key()
+                if not api_key:
+                    live_call_status.value = "Set Gemini API Key first"
+                    page.update()
+                    break
+
+                if audio_recorder is None:
+                    live_call_status.value = "Mic unavailable — type & send, or tap Exit"
+                    page.update()
+                    await asyncio.sleep(2.0)
+                    continue
+
+                live_call_state["phase"] = "listening"
+                live_call_status.value = f"Listening ({LIVE_TURN_LISTEN_SECONDS}s)..."
+                sync_header_state()
+                page.update()
+
+                rec_path = new_voice_note_path()
+                try:
+                    await audio_recorder.start_recording(output_path=rec_path)
+                except Exception:
+                    live_call_status.value = "Mic start failed — tap Exit or retry"
+                    page.update()
+                    await asyncio.sleep(2.0)
+                    continue
+
+                for _ in range(LIVE_TURN_LISTEN_SECONDS):
+                    if stop_ev.is_set() or not live_call_state["active"]:
+                        break
+                    await asyncio.sleep(1.0)
+
+                saved_path = None
+                try:
+                    saved_path = await audio_recorder.stop_recording()
+                except Exception:
+                    saved_path = None
+
+                if stop_ev.is_set() or not live_call_state["active"]:
+                    break
+
+                audio_path = saved_path or rec_path
+                _register_live_recording(audio_path)
+                ok, _ = validate_attachment_guardrails(audio_path or "", "audio")
+                if not audio_path or not ok:
+                    await asyncio.sleep(0.3)
+                    continue
+
+                live_call_state["phase"] = "thinking"
+                live_call_status.value = "Dikshu thinking..."
+                sync_header_state()
+                page.update()
+
+                try:
+                    mime_aud, b64_aud = await asyncio.to_thread(encode_audio_file, audio_path)
+                    sys_prompt = get_dynamic_system_prompt(
+                        memories,
+                        cid_mode=cid_mode_state["active"],
+                        query_hint="live two-way voice",
+                        archived_memories=archived_recall,
+                    )
+                    reply = await asyncio.to_thread(
+                        _ask_gemini_single_turn,
+                        api_key,
+                        sys_prompt,
+                        [
+                            {"inline_data": {"mime_type": mime_aud, "data": b64_aud}},
+                            {
+                                "text": (
+                                    "Reply naturally in 1-2 short Hinglish sentences for a live voice call. "
+                                    "If the user explicitly asks to end/exit/bye/quit, reply briefly with 'Alright bhai, bye!'."
+                                )
+                            },
+                        ],
+                        220,
+                        0.75,
+                    )
+                except Exception as turn_ex:
+                    print(f"[Dixit Live] turn gemini err={turn_ex}")
+                    await asyncio.sleep(0.5)
+                    continue
+
+                if stop_ev.is_set() or not live_call_state["active"]:
+                    break
+
+                spoken, _ = parse_sight_response(reply)
+                spoken_clean = (spoken or reply or "").strip()
+                if not spoken_clean:
+                    await asyncio.sleep(0.4)
+                    continue
+
+                turn_count += 1
+                ts_now = current_timestamp()
+                date_now = current_date_iso()
+                chat_history.append(
+                    {"role": "model", "parts": [{"text": spoken_clean}], "timestamp": ts_now, "date": date_now}
+                )
+                save_history(sanitize_history_entries(chat_history))
+                render_saved_chat()
+
+                live_call_state["phase"] = "speaking"
+                live_call_status.value = "Dikshu speaking..."
+                sync_header_state()
+
+                saved_mp3 = ""
+                for attempt in range(2):
+                    base_mp3 = new_live_turn_audio_path()
+                    mp3_path = os.path.join(
+                        os.path.dirname(base_mp3),
+                        f"live_call_turn_{turn_count}_{int(time.time() * 1000)}_{attempt}.mp3",
+                    )
+                    try:
+                        saved_mp3 = await synthesize_hinglish_mp3(
+                            spoken_clean,
+                            mp3_path,
+                            voice="hi-IN-MadhurNeural",
+                            rate="+10%",
+                        )
+                    except Exception as tts_ex:
+                        print(f"[Dixit Live] tts attempt {attempt} err={tts_ex}")
+                        saved_mp3 = ""
+                    if saved_mp3 and os.path.exists(saved_mp3) and os.path.getsize(saved_mp3) > 0:
+                        break
+                    await asyncio.sleep(0.25)
+
+                if saved_mp3:
+                    _register_live_recording(saved_mp3)
+
+                saved_mp3_valid = bool(
+                    saved_mp3 and os.path.exists(saved_mp3) and os.path.getsize(saved_mp3) > 0
+                )
+                print(
+                    f"[Dixit Live] turn={turn_count} valid={saved_mp3_valid} path={saved_mp3} text_len={len(spoken_clean)}"
+                )
+
+                if saved_mp3_valid and fta is not None and hasattr(fta, "Audio") and live_call_state["active"]:
+                    turn_player = None
+                    try:
+                        if sight_audio_player is not None:
+                            try:
+                                await sight_audio_player.release()
+                            except Exception:
+                                pass
+                        turn_player = fta.Audio(src=saved_mp3, autoplay=False)
+                        live_call_player_ref["player"] = turn_player
+                        active_audio_players.append(turn_player)
+                        page.services.append(turn_player)
+                        page.update()
+                        await asyncio.sleep(0.05)
+                        await turn_player.play()
+                        est_wait = max(1.5, min(9.0, len(spoken_clean) / 15.0))
+                        for _ in range(int(est_wait * 2)):
+                            if stop_ev.is_set() or not live_call_state["active"]:
+                                break
+                            await asyncio.sleep(0.5)
+                    except Exception as ex:
+                        print(f"[Dixit Live] audio play err={ex}")
+                        speak_text_async(spoken_clean, enabled=True)
+                        await asyncio.sleep(2.2)
+                    finally:
+                        live_call_player_ref["player"] = None
+                        if turn_player is not None:
+                            try:
+                                await turn_player.release()
+                            except Exception:
+                                pass
+                            try:
+                                if turn_player in active_audio_players:
+                                    active_audio_players.remove(turn_player)
+                            except Exception:
+                                pass
+                            try:
+                                if turn_player in page.services:
+                                    page.services.remove(turn_player)
+                            except Exception:
+                                pass
+                else:
+                    page.update()
+                    speak_text_async(spoken_clean, enabled=True)
+                    await asyncio.sleep(2.2)
+
+                # Rolling eviction after the 7th turn: recording 1 is erased, then oldest on each subsequent turn
+                if turn_count >= LIVE_CALL_RETENTION_LIMIT:
+                    _cleanup_live_call_artifacts(clear_all=False)
+        finally:
+            live_call_state["task_running"] = False
+
+    def start_live_conversation(e=None):
+        if live_call_state["active"]:
+            return
+        stop_ev = threading.Event()
+        live_call_state["active"] = True
+        live_call_state["phase"] = "listening"
+        live_call_state["stop_event"] = stop_ev
+        live_call_bar.visible = True
+        live_call_status.value = "Starting live voice..."
+        sync_live_call_ui()
+        sync_header_state()
+        page.update()
+        if not live_call_state["task_running"]:
+            page.run_task(_run_live_conversation_loop, stop_ev)
+
+    live_call_bar = ft.Container(
+        visible=False,
+        padding=ft.Padding(left=12, right=8, top=6, bottom=6),
+        border_radius=12,
+        bgcolor=BG_SURFACE_ALT,
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.55, ACCENT_CYAN)),
+        content=ft.Row(
+            spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Icon(ft.Icons.RECORD_VOICE_OVER_ROUNDED, size=18, color=ACCENT_CYAN),
+                live_call_status,
+                ft.Button(
+                    "Exit",
+                    icon=ft.Icons.CALL_END_ROUNDED,
+                    bgcolor=ACCENT_RED,
+                    color=ft.Colors.WHITE,
+                    on_click=lambda e: page.run_task(end_live_conversation, "Exited live conversation"),
+                ),
+            ],
+        ),
+    )
+
     # === MAIN SECTION 3: CHAT VIEWPORT, STARS, SEARCH JUMP, AUDIO & RANDOM CHECK-INS ===
     async def scroll_to_bottom(e=None):
         user_is_scrolled_up["flag"] = False
@@ -2157,11 +2512,10 @@ def main(page: ft.Page):
         page.update()
 
     async def active_session_checkin_loop():
-        """Sends a random check-in while the app stays open on screen, and drains eligible drafts."""
         while True:
             sleep_seconds = random.randint(ACTIVE_CHECKIN_MIN_SECONDS, ACTIVE_CHECKIN_MAX_SECONDS)
             await asyncio.sleep(sleep_seconds)
-            if stream_control["active"] or recording_state["active"]:
+            if stream_control["active"] or recording_state["active"] or live_call_state["active"]:
                 continue
             if draft_queue and load_api_key():
                 ready_idx, _ = peek_next_ready_draft(draft_queue, min_retry_gap_seconds=15.0)
@@ -2431,8 +2785,8 @@ def main(page: ft.Page):
         selection_state["indices"].clear()
         selection_state["active"] = False
         sync_selection_actions()
-        cleanup_voice_recordings()
         clear_attachment()
+        cleanup_voice_recordings(referenced_paths=set(), include_scenes=True)
         suggested_memory_state["note"] = None
         suggest_memory_bar.visible = False
         followup_row.visible = False
@@ -2509,13 +2863,29 @@ def main(page: ft.Page):
         content=ft.Text("D", color=ft.Colors.WHITE, weight=ft.FontWeight.BOLD, size=16),
     )
 
+    live_call_app_btn = ft.IconButton(
+        icon=ft.Icons.CALL_ROUNDED,
+        icon_color=ACCENT_GREEN,
+        tooltip="Start / Exit Live Call",
+        on_click=lambda e: (
+            page.run_task(end_live_conversation, "Exited live conversation")
+            if live_call_state["active"]
+            else start_live_conversation(e)
+        ),
+    )
+
+    def sync_live_call_ui():
+        active = bool(live_call_state["active"])
+        live_call_app_btn.icon = ft.Icons.CALL_END_ROUNDED if active else ft.Icons.CALL_ROUNDED
+        live_call_app_btn.icon_color = ACCENT_RED if active else ACCENT_GREEN
+        live_call_bar.visible = active
+
     def build_appbar_overflow_menu(
         on_select_mode,
         on_export,
         on_api_key,
         on_clear_chat,
     ) -> ft.PopupMenuButton:
-        """Groups secondary AppBar actions into a single overflow menu for mobile headroom."""
         def _item(label: str, icon, handler, is_danger: bool = False) -> ft.PopupMenuItem:
             fg = ACCENT_RED if is_danger else TEXT_PRIMARY
             return ft.PopupMenuItem(
@@ -2579,6 +2949,7 @@ def main(page: ft.Page):
         ),
         actions=[
             delete_selected_btn,
+            live_call_app_btn,
             quiet_mode_btn,
             ft.IconButton(
                 icon=ft.Icons.SEARCH_ROUNDED,
@@ -3449,6 +3820,13 @@ def main(page: ft.Page):
         if not text and not batch_attachments:
             return
 
+        if not batch_attachments and is_exit_command(text):
+            if override_text is None:
+                user_input.value = ""
+                sync_composer_controls()
+            page.run_task(end_live_conversation, "Exited live conversation")
+            return
+
         if not batch_attachments:
             img_req = detect_image_request(text)
             if img_req:
@@ -3554,10 +3932,12 @@ def main(page: ft.Page):
     refresh_lens_row()
     sync_draft_queue_bar()
     sync_selection_actions()
+    sync_live_call_ui()
     sync_header_state()
 
     starter_items = [
         *get_contextual_starters(),
+        ("Live Call", start_live_conversation),
         ("Random Ping", trigger_manual_random_ping),
         ("Snooze 2h", snooze_two_hours),
     ]
@@ -3573,7 +3953,9 @@ def main(page: ft.Page):
                 else (lambda e, prompt=v_prompt: dispatch_send(prompt))
             ),
             content=ft.Text(
-                f"🎲 {v_label}" if v_label == "Random Ping" else (f"💤 {v_label}" if v_label == "Snooze 2h" else v_label),
+                f"📞 {v_label}"
+                if v_label == "Live Call"
+                else (f"🎲 {v_label}" if v_label == "Random Ping" else (f"💤 {v_label}" if v_label == "Snooze 2h" else v_label)),
                 size=11.5,
                 color=ACCENT_CYAN if callable(v_prompt) else TEXT_PRIMARY,
                 weight=ft.FontWeight.W_600 if callable(v_prompt) else ft.FontWeight.NORMAL,
@@ -3921,7 +4303,6 @@ def main(page: ft.Page):
         _narrate_hinglish(spoken or reply)
 
     async def toggle_talk_while_seeing(e=None):
-        """Lets you speak a Hinglish question/idea request while Dixit sees the current frame, with text fallback."""
         if audio_recorder is None:
             fallback_prompt = (user_input.value or "").strip() or sight_state["selected_prompt"]
             sight_status_text.value = "Mic unavailable — asking with current frame & prompt"
@@ -4058,6 +4439,12 @@ def main(page: ft.Page):
             spacing=8,
             scroll=ft.ScrollMode.AUTO,
             controls=[
+                _drawer_tile(
+                    ft.Icons.CALL_ROUNDED,
+                    "Live Call",
+                    lambda e: (close_drawer_if_open(), start_live_conversation(e)),
+                    tint=ACCENT_GREEN,
+                ),
                 _drawer_tile(ft.Icons.ADD_PHOTO_ALTERNATE_ROUNDED, "Photos", pick_image),
                 _drawer_tile(ft.Icons.ATTACH_FILE_ROUNDED, "Docs", pick_document),
                 _drawer_tile(
@@ -4118,6 +4505,7 @@ def main(page: ft.Page):
             tight=True,
             controls=[
                 telemetry_hud.container,
+                live_call_bar,
                 draft_queue_bar,
                 suggest_memory_bar,
                 followup_row,

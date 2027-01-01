@@ -4,12 +4,23 @@ import random
 import re
 from datetime import date, datetime
 
-APP_VERSION = "20.4.0"
+APP_VERSION = "20.5.0"
 BACKUP_SCHEMA_VERSION = 21
 
 BIRTH_DATE = date(1999, 2, 25)
 MAX_MEMORIES = 20
 MEMORY_TAGS = ("exam", "prep", "routine", "general", "sight")
+
+EXIT_COMMANDS = (
+    "exit",
+    "quit",
+    "bye",
+    "goodbye",
+    "end call",
+    "stop call",
+    "band kar",
+    "bas kar",
+)
 
 STARTER_GREETING = (
     "Aur Ashu! Kya scene hai bhai? Koi photo judge karwani hai, "
@@ -66,6 +77,15 @@ _IMAGE_REQUEST_PATTERNS = (
     "draw ", "generate image", "create image", "make an image", "picture bana",
     "photo bana", "scene bana", "sketch ", "illustrate ", "image dikha",
 )
+
+
+def is_exit_command(text: str | None) -> bool:
+    clean = " ".join((text or "").lower().strip().split())
+    if not clean:
+        return False
+    return clean in EXIT_COMMANDS or any(
+        clean.startswith(f"{cmd} ") or clean.endswith(f" {cmd}") for cmd in EXIT_COMMANDS
+    )
 
 
 def get_lens_generation_config(lens_key: str, use_cid: bool = False) -> dict[str, float | int]:

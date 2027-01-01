@@ -4,13 +4,14 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 
-# Flet / Flutter build outputs
+# Flet / Flutter build outputs & runtime storage
 build/
+.flet/
 .dart_tool/
 .flutter-plugins
 .flutter-plugins-dependencies
 
-# Local chat history, memory, archives, keys & voice recordings
+# Local chat history, memory, archives, keys & media
 src/dixit_chat_history.json
 dixit_chat_history.json
 src/dixit_memory.json
@@ -33,6 +34,16 @@ src/dixit_transcript_*.md
 dixit_transcript_*.md
 src/dixit_voice_*.wav
 dixit_voice_*.wav
+src/dixit_cam_*.jpg
+dixit_cam_*.jpg
+src/dixit_vid_*.mp4
+dixit_vid_*.mp4
+src/dixit_scene_*.png
+dixit_scene_*.png
+src/live_call_turn*.mp3
+live_call_turn*.mp3
+src/live_sight.mp3
+live_sight.mp3
 
 # OS files
 .DS_Store
