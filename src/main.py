@@ -13,6 +13,7 @@ import requests
 
 from media import (
     SUPPORTED_DOC_EXTENSIONS,
+    build_call_health_summary,
     build_document_gemini_parts,
     build_smart_context,
     encode_audio_file,
@@ -68,6 +69,7 @@ from storage import (
     load_draft_queue,
     load_history,
     load_last_checkin_ts,
+    load_live_call_digest,
     load_memories,
     load_quiet_mode,
     load_saved_device_key,
@@ -90,6 +92,7 @@ from storage import (
     save_draft_queue,
     save_history,
     save_last_checkin_ts,
+    save_live_call_digest,
     save_memories,
     save_quiet_mode,
     save_starred_indices,
@@ -115,7 +118,7 @@ except Exception:
     far = None
 
 SIGHT_INTERVAL_SECONDS = 7
-LIVE_TURN_LISTEN_SECONDS = 6
+LIVE_TURN_LISTEN_SECONDS = 10
 CAMERA_JUDGE_PROMPTS: list[tuple[str, str]] = [
     ("Live Sight", "Live camera mein jo dikh raha hai uska crisp Hinglish review de."),
     ("Ideas Do", "Jo tu camera mein dekh raha hai uske basis par 2-3 practical ideas de."),
@@ -136,12 +139,14 @@ ACCENT_GREEN = "#34D399"
 ACCENT_RED = "#F87171"
 TEXT_PRIMARY = "#F1F5F9"
 TEXT_MUTED = "#94A3B8"
+MONO_FONT = "Consolas"
 
 MAX_ATTACHMENTS = 15
 MAX_BUBBLE_WIDTH = 315
-ACTIVE_CHECKIN_MIN_SECONDS = 20 * 60
-ACTIVE_CHECKIN_MAX_SECONDS = 60 * 60
-AUTO_CHECKIN_COOLDOWN_SECONDS = 4 * 3600
+LIVE_TURN_GAP_SECONDS = 0.5
+ACTIVE_CHECKIN_MIN_SECONDS = 5 * 60
+ACTIVE_CHECKIN_MAX_SECONDS = 15 * 60
+AUTO_CHECKIN_COOLDOWN_SECONDS = 1 * 3600
 
 MODELS = [
     "gemini-3.5-flash-lite",
@@ -185,7 +190,13 @@ class StreamTelemetryHUD:
         self.first_chunk_ts: float | None = None
         self.char_count: int = 0
 
-        self.badge_text = ft.Text("", size=10.5, weight=ft.FontWeight.W_500, color=TEXT_MUTED)
+        self.badge_text = ft.Text(
+            "",
+            size=10.5,
+            weight=ft.FontWeight.W_500,
+            color=TEXT_MUTED,
+            font_family=MONO_FONT,
+        )
         self.container = ft.Container(
             visible=False,
             padding=ft.Padding(left=10, right=10, top=4, bottom=4),
@@ -339,10 +350,15 @@ def _resolve_audio_recorder_cls():
 
 # === MAIN SECTION 2: APP STATE, DIALOGS, MEMORY CONFLICT & DRAFT QUEUE ===
 def main(page: ft.Page):
-    page.title = "Dixit"
+    page.title = "Dixit.AI"
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = BG_CANVAS
     page.padding = 0
+    page.fonts = {
+        "Courgette": "fonts/Courgette-Regular.ttf",
+    }
+    page.theme = ft.Theme(font_family="Courgette")
+    page.dark_theme = ft.Theme(font_family="Courgette")
 
     chat_history = sanitize_history_entries(load_history())
     memories = [repair_mojibake(m) for m in load_memories()]
@@ -368,6 +384,8 @@ def main(page: ft.Page):
         "phase": "idle",  # idle | listening | thinking | speaking
         "stop_event": None,
         "task_running": False,
+        "turns_completed": 0,
+        "last_tts_ok": None,
     }
     chat_search_state = {
         "open": False,
@@ -479,8 +497,15 @@ def main(page: ft.Page):
         current_audio_state["subtitle_ctrl"] = None
         current_audio_state["default_subtitle"] = ""
 
+    last_call_digest = load_live_call_digest()
+    last_call_summary_str = str(last_call_digest.get("summary") or "")
+    initial_status = (
+        f"Last call: {last_call_summary_str}"
+        if last_call_summary_str
+        else get_ambient_status()
+    )
     status_text = ft.Text(
-        get_ambient_status(),
+        initial_status,
         size=11.5,
         color=TEXT_MUTED,
         max_lines=1,
@@ -499,7 +524,12 @@ def main(page: ft.Page):
         border_radius=10,
         bgcolor=ft.Colors.with_opacity(0.18, ACCENT_AMBER),
         border=ft.Border.all(1, ft.Colors.with_opacity(0.55, ACCENT_AMBER)),
-        content=ft.Text("CID", size=9.5, weight=ft.FontWeight.BOLD, color=ACCENT_AMBER),
+        content=ft.Text("CID", size=9.5, weight=ft.FontWeight.BOLD, color=ACCENT_AMBER, font_family=MONO_FONT),
+    )
+    hero_last_call_text = ft.Text(
+        f"Last call: {last_call_summary_str}" if last_call_summary_str else "Pick a reply lens or drop a photo, doc, or voice note.",
+        size=12,
+        color=ACCENT_CYAN if last_call_summary_str else TEXT_MUTED,
     )
 
     def sync_header_state(custom_subtitle: str | None = None):
@@ -508,7 +538,7 @@ def main(page: ft.Page):
         if custom_subtitle:
             status_text.value = custom_subtitle
         elif live_call_state["active"]:
-            status_text.value = f"Live Call • {live_call_state['phase']}"
+            status_text.value = f"Live Call • {live_call_state['phase']} (T{live_call_state['turns_completed']})"
         elif selection_state["active"]:
             status_text.value = f"Selected {len(selection_state['indices'])} • Recall kept"
         elif recording_state["active"]:
@@ -731,7 +761,7 @@ def main(page: ft.Page):
                                 tight=True,
                                 expand=True,
                                 controls=[
-                                    ft.Text(header, size=10.5, color=TEXT_MUTED),
+                                    ft.Text(header, size=10.5, color=TEXT_MUTED, font_family=MONO_FONT),
                                     ft.Text(item.get("text", ""), size=12.5, color=TEXT_PRIMARY),
                                 ],
                             ),
@@ -779,7 +809,7 @@ def main(page: ft.Page):
         page.update()
 
     # --- Memory Vault + Health Digest + Chip Toolbar + Search + Edit + Backup/Restore ---
-    vault_health_text = ft.Text("", size=11, color=TEXT_MUTED)
+    vault_health_text = ft.Text("", size=11, color=TEXT_MUTED, font_family=MONO_FONT)
     memory_search_input = ft.TextField(
         hint_text="Search memories or [tag]...",
         prefix_icon=ft.Icons.SEARCH_ROUNDED,
@@ -1289,10 +1319,10 @@ def main(page: ft.Page):
     def open_transcript_dialog(e=None):
         stats = compute_session_stats(chat_history, memories, starred_count=len(starred_indices))
         snapshot_row.controls = [
-            ft.Text(f"You: {stats['user_messages']}", size=11, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
-            ft.Text(f"Bot: {stats['bot_messages']}", size=11, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
-            ft.Text(f"Mem: {stats['memory_count']}", size=11, weight=ft.FontWeight.W_600, color=ACCENT_CYAN),
-            ft.Text(f"⭐ {stats['starred_count']}", size=11, weight=ft.FontWeight.W_600, color=ACCENT_AMBER),
+            ft.Text(f"You: {stats['user_messages']}", size=11, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY, font_family=MONO_FONT),
+            ft.Text(f"Bot: {stats['bot_messages']}", size=11, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY, font_family=MONO_FONT),
+            ft.Text(f"Mem: {stats['memory_count']}", size=11, weight=ft.FontWeight.W_600, color=ACCENT_CYAN, font_family=MONO_FONT),
+            ft.Text(f"⭐ {stats['starred_count']}", size=11, weight=ft.FontWeight.W_600, color=ACCENT_AMBER, font_family=MONO_FONT),
         ]
         transcript_field.value = format_transcript_markdown(chat_history)
         transcript_dialog.open = True
@@ -1391,9 +1421,28 @@ def main(page: ft.Page):
 
     # --- Live Two-Way Conversation Bar + Exit Handler ---
     live_call_status = ft.Text("Live voice idle", size=11.5, color=TEXT_PRIMARY, expand=True)
+    live_call_health_chip = ft.Text("Turns 0 • Slot 0/7", size=10.5, color=ACCENT_CYAN, font_family=MONO_FONT)
+    live_call_phase_icon = ft.Icon(ft.Icons.RECORD_VOICE_OVER_ROUNDED, size=18, color=ACCENT_CYAN)
     live_call_recordings_history: list[str] = []
     live_call_player_ref: dict = {"player": None}
     LIVE_CALL_RETENTION_LIMIT = 7
+
+    def _sync_live_call_health_chip() -> None:
+        phase = live_call_state.get("phase", "idle")
+        if phase == "listening":
+            live_call_phase_icon.color = ACCENT_RED
+        elif phase == "thinking":
+            live_call_phase_icon.color = ACCENT_AMBER
+        elif phase == "speaking":
+            live_call_phase_icon.color = ACCENT_GREEN
+        else:
+            live_call_phase_icon.color = ACCENT_CYAN
+        live_call_health_chip.value = build_call_health_summary(
+            turns_completed=int(live_call_state.get("turns_completed", 0)),
+            retained_recordings=len(live_call_recordings_history),
+            retention_limit=LIVE_CALL_RETENTION_LIMIT,
+            last_tts_ok=live_call_state.get("last_tts_ok"),
+        )
 
     def _register_live_recording(path: str | None) -> None:
         if not path:
@@ -1407,21 +1456,22 @@ def main(page: ft.Page):
                     os.remove(oldest)
             except OSError:
                 pass
+        _sync_live_call_health_chip()
+
+    def _release_service_control(ctrl) -> None:
+        if ctrl is None:
+            return
+        for collection in (active_audio_players, page.services):
+            try:
+                if ctrl in collection:
+                    collection.remove(ctrl)
+            except Exception:
+                pass
 
     def _cleanup_live_call_artifacts(clear_all: bool = False) -> None:
         player = live_call_player_ref.get("player")
         live_call_player_ref["player"] = None
-        if player is not None:
-            try:
-                if player in active_audio_players:
-                    active_audio_players.remove(player)
-            except Exception:
-                pass
-            try:
-                if player in page.services:
-                    page.services.remove(player)
-            except Exception:
-                pass
+        _release_service_control(player)
 
         if clear_all:
             for path in list(live_call_recordings_history):
@@ -1438,8 +1488,18 @@ def main(page: ft.Page):
                 )
             except Exception:
                 pass
+            _sync_live_call_health_chip()
 
     async def end_live_conversation(reason: str = "Conversation ended"):
+        summary = build_call_health_summary(
+            turns_completed=int(live_call_state.get("turns_completed", 0)),
+            retained_recordings=len(live_call_recordings_history),
+            retention_limit=LIVE_CALL_RETENTION_LIMIT,
+            last_tts_ok=live_call_state.get("last_tts_ok"),
+        )
+        save_live_call_digest(summary, int(live_call_state.get("turns_completed", 0)))
+        hero_last_call_text.value = f"Last call: {summary}"
+        hero_last_call_text.color = ACCENT_CYAN
         live_call_state["active"] = False
         live_call_state["phase"] = "idle"
         ev = live_call_state.get("stop_event")
@@ -1486,13 +1546,15 @@ def main(page: ft.Page):
         live_call_bar.visible = False
         set_inputs_enabled(True)
         sync_live_call_ui()
-        sync_header_state(reason)
+        sync_header_state(f"{reason} • {summary}")
         show_snack(f"{reason} 👋", duration=1600)
         page.update()
 
     async def _run_live_conversation_loop(stop_ev: threading.Event):
         live_call_state["task_running"] = True
-        turn_count = 0
+        live_call_state["turns_completed"] = 0
+        live_call_state["last_tts_ok"] = None
+        _sync_live_call_health_chip()
         try:
             while not stop_ev.is_set() and live_call_state["active"]:
                 api_key = load_api_key()
@@ -1504,11 +1566,13 @@ def main(page: ft.Page):
                 if audio_recorder is None:
                     live_call_status.value = "Mic unavailable — type & send, or tap Exit"
                     page.update()
-                    await asyncio.sleep(2.0)
+                    if not stop_ev.is_set() and live_call_state["active"]:
+                        await asyncio.sleep(max(1.0, LIVE_TURN_GAP_SECONDS * 2))
                     continue
 
                 live_call_state["phase"] = "listening"
                 live_call_status.value = f"Listening ({LIVE_TURN_LISTEN_SECONDS}s)..."
+                _sync_live_call_health_chip()
                 sync_header_state()
                 page.update()
 
@@ -1518,7 +1582,8 @@ def main(page: ft.Page):
                 except Exception:
                     live_call_status.value = "Mic start failed — tap Exit or retry"
                     page.update()
-                    await asyncio.sleep(2.0)
+                    if not stop_ev.is_set() and live_call_state["active"]:
+                        await asyncio.sleep(max(1.0, LIVE_TURN_GAP_SECONDS * 2))
                     continue
 
                 for _ in range(LIVE_TURN_LISTEN_SECONDS):
@@ -1539,11 +1604,13 @@ def main(page: ft.Page):
                 _register_live_recording(audio_path)
                 ok, _ = validate_attachment_guardrails(audio_path or "", "audio")
                 if not audio_path or not ok:
-                    await asyncio.sleep(0.3)
+                    if not stop_ev.is_set() and live_call_state["active"]:
+                        await asyncio.sleep(LIVE_TURN_GAP_SECONDS)
                     continue
 
                 live_call_state["phase"] = "thinking"
                 live_call_status.value = "Dikshu thinking..."
+                _sync_live_call_health_chip()
                 sync_header_state()
                 page.update()
 
@@ -1573,7 +1640,8 @@ def main(page: ft.Page):
                     )
                 except Exception as turn_ex:
                     print(f"[Dixit Live] turn gemini err={turn_ex}")
-                    await asyncio.sleep(0.5)
+                    if not stop_ev.is_set() and live_call_state["active"]:
+                        await asyncio.sleep(LIVE_TURN_GAP_SECONDS)
                     continue
 
                 if stop_ev.is_set() or not live_call_state["active"]:
@@ -1582,10 +1650,31 @@ def main(page: ft.Page):
                 spoken, _ = parse_sight_response(reply)
                 spoken_clean = (spoken or reply or "").strip()
                 if not spoken_clean:
-                    await asyncio.sleep(0.4)
+                    if not stop_ev.is_set() and live_call_state["active"]:
+                        await asyncio.sleep(LIVE_TURN_GAP_SECONDS)
                     continue
 
-                turn_count += 1
+                spoken_norm = " ".join(
+                    "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in spoken_clean.lower()).split()
+                )
+                exit_markers = (
+                    "alright bhai bye",
+                    "bye bhai",
+                    "jaldi bye",
+                    "baad mein baat",
+                    "baad me baat",
+                    "call band",
+                    "exit kar",
+                    "goodbye",
+                )
+                user_asked_exit = (
+                    is_exit_command(spoken_clean)
+                    or any(marker in spoken_norm for marker in exit_markers)
+                    or ("bye" in spoken_norm.split() and len(spoken_norm.split()) <= 18)
+                )
+
+                live_call_state["turns_completed"] += 1
+                turn_count = live_call_state["turns_completed"]
                 ts_now = current_timestamp()
                 date_now = current_date_iso()
                 chat_history.append(
@@ -1594,8 +1683,16 @@ def main(page: ft.Page):
                 save_history(sanitize_history_entries(chat_history))
                 render_saved_chat()
 
+                if user_asked_exit:
+                    live_call_state["active"] = False
+                    live_call_state["phase"] = "idle"
+                    stop_ev.set()
+                    page.run_task(end_live_conversation, "Exited live conversation")
+                    break
+
                 live_call_state["phase"] = "speaking"
                 live_call_status.value = "Dikshu speaking..."
+                _sync_live_call_health_chip()
                 sync_header_state()
 
                 saved_mp3 = ""
@@ -1617,7 +1714,7 @@ def main(page: ft.Page):
                         saved_mp3 = ""
                     if saved_mp3 and os.path.exists(saved_mp3) and os.path.getsize(saved_mp3) > 0:
                         break
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(min(0.25, LIVE_TURN_GAP_SECONDS * 0.5))
 
                 if saved_mp3:
                     _register_live_recording(saved_mp3)
@@ -1625,34 +1722,49 @@ def main(page: ft.Page):
                 saved_mp3_valid = bool(
                     saved_mp3 and os.path.exists(saved_mp3) and os.path.getsize(saved_mp3) > 0
                 )
+                live_call_state["last_tts_ok"] = saved_mp3_valid
+                _sync_live_call_health_chip()
                 print(
                     f"[Dixit Live] turn={turn_count} valid={saved_mp3_valid} path={saved_mp3} text_len={len(spoken_clean)}"
                 )
 
                 if saved_mp3_valid and fta is not None and hasattr(fta, "Audio") and live_call_state["active"]:
                     turn_player = None
+                    playback_done = asyncio.Event()
+
+                    def _on_turn_audio_state(ev):
+                        state_val = str(getattr(ev, "data", "") or "").lower()
+                        if state_val in ("completed", "disposed", "stopped"):
+                            playback_done.set()
+
                     try:
                         if sight_audio_player is not None:
                             try:
                                 await sight_audio_player.release()
                             except Exception:
                                 pass
-                        turn_player = fta.Audio(src=saved_mp3, autoplay=False)
+                        turn_player = fta.Audio(
+                            src=saved_mp3,
+                            autoplay=False,
+                            on_state_change=_on_turn_audio_state,
+                        )
                         live_call_player_ref["player"] = turn_player
                         active_audio_players.append(turn_player)
                         page.services.append(turn_player)
                         page.update()
                         await asyncio.sleep(0.05)
                         await turn_player.play()
-                        est_wait = max(1.5, min(9.0, len(spoken_clean) / 15.0))
-                        for _ in range(int(est_wait * 2)):
-                            if stop_ev.is_set() or not live_call_state["active"]:
-                                break
-                            await asyncio.sleep(0.5)
+                        est_wait = max(0.8, min(10.0, len(spoken_clean) / 15.0))
+                        try:
+                            await asyncio.wait_for(playback_done.wait(), timeout=est_wait)
+                        except asyncio.TimeoutError:
+                            pass
                     except Exception as ex:
                         print(f"[Dixit Live] audio play err={ex}")
+                        live_call_state["last_tts_ok"] = False
+                        _sync_live_call_health_chip()
                         speak_text_async(spoken_clean, enabled=True)
-                        await asyncio.sleep(2.2)
+                        await asyncio.sleep(max(0.6, LIVE_TURN_GAP_SECONDS))
                     finally:
                         live_call_player_ref["player"] = None
                         if turn_player is not None:
@@ -1660,24 +1772,25 @@ def main(page: ft.Page):
                                 await turn_player.release()
                             except Exception:
                                 pass
-                            try:
-                                if turn_player in active_audio_players:
-                                    active_audio_players.remove(turn_player)
-                            except Exception:
-                                pass
-                            try:
-                                if turn_player in page.services:
-                                    page.services.remove(turn_player)
-                            except Exception:
-                                pass
+                            _release_service_control(turn_player)
                 else:
                     page.update()
                     speak_text_async(spoken_clean, enabled=True)
-                    await asyncio.sleep(2.2)
+                    await asyncio.sleep(max(0.6, LIVE_TURN_GAP_SECONDS))
+
+                if user_asked_exit:
+                    live_call_state["active"] = False
+                    live_call_state["phase"] = "idle"
+                    stop_ev.set()
+                    page.run_task(end_live_conversation, "Exited live conversation")
+                    break
 
                 # Rolling eviction after the 7th turn: recording 1 is erased, then oldest on each subsequent turn
                 if turn_count >= LIVE_CALL_RETENTION_LIMIT:
                     _cleanup_live_call_artifacts(clear_all=False)
+
+                if not stop_ev.is_set() and live_call_state["active"]:
+                    await asyncio.sleep(LIVE_TURN_GAP_SECONDS)
         finally:
             live_call_state["task_running"] = False
 
@@ -1685,11 +1798,18 @@ def main(page: ft.Page):
         if live_call_state["active"]:
             return
         stop_ev = threading.Event()
-        live_call_state["active"] = True
-        live_call_state["phase"] = "listening"
-        live_call_state["stop_event"] = stop_ev
+        live_call_state.update(
+            {
+                "active": True,
+                "phase": "listening",
+                "stop_event": stop_ev,
+                "turns_completed": 0,
+                "last_tts_ok": None,
+            }
+        )
         live_call_bar.visible = True
         live_call_status.value = "Starting live voice..."
+        _sync_live_call_health_chip()
         sync_live_call_ui()
         sync_header_state()
         page.update()
@@ -1706,8 +1826,9 @@ def main(page: ft.Page):
             spacing=8,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
-                ft.Icon(ft.Icons.RECORD_VOICE_OVER_ROUNDED, size=18, color=ACCENT_CYAN),
+                live_call_phase_icon,
                 live_call_status,
+                live_call_health_chip,
                 ft.Button(
                     "Exit",
                     icon=ft.Icons.CALL_END_ROUNDED,
@@ -1809,12 +1930,8 @@ def main(page: ft.Page):
                             tight=True,
                             expand=True,
                             controls=[
-                                ft.Text("Dikshu • Cousin & CID Buddy", weight=ft.FontWeight.W_700, size=15, color=TEXT_PRIMARY),
-                                ft.Text(
-                                    "Pick a reply lens or drop a photo, doc, or voice note.",
-                                    size=12,
-                                    color=TEXT_MUTED,
-                                ),
+                                ft.Text("Dixit.AI • Cousin & CID Buddy", weight=ft.FontWeight.W_700, size=15, color=TEXT_PRIMARY),
+                                hero_last_call_text,
                             ],
                         ),
                     ],
@@ -1837,7 +1954,7 @@ def main(page: ft.Page):
         page.update()
 
     # --- In-Chat Search + Starred Filter + Match Jump (▲ / ▼) ---
-    chat_search_count_text = ft.Text("", size=11, color=TEXT_MUTED)
+    chat_search_count_text = ft.Text("", size=11, color=TEXT_MUTED, font_family=MONO_FONT)
 
     async def jump_to_search_match(delta: int):
         keys = chat_search_state["match_keys"]
@@ -2036,7 +2153,7 @@ def main(page: ft.Page):
                         border_radius=12,
                         bgcolor=BG_SURFACE,
                         border=ft.Border.all(1, BORDER_SUBTLE),
-                        content=ft.Text(day_label, size=10.5, weight=ft.FontWeight.W_600, color=TEXT_MUTED),
+                        content=ft.Text(day_label, size=10.5, weight=ft.FontWeight.W_600, color=TEXT_MUTED, font_family=MONO_FONT),
                     )
                 ],
             )
@@ -2115,11 +2232,11 @@ def main(page: ft.Page):
                 )
             )
 
-        footer_controls.append(ft.Text(ts_text, size=10, color=ft.Colors.with_opacity(0.68, fg_color)))
+        footer_controls.append(ft.Text(ts_text, size=10, color=ft.Colors.with_opacity(0.68, fg_color), font_family=MONO_FONT))
 
         if is_user:
             footer_controls.append(
-                ft.Text("✓✓", size=10, weight=ft.FontWeight.BOLD, color=ft.Colors.with_opacity(0.88, fg_color))
+                ft.Text("✓✓", size=10, weight=ft.FontWeight.BOLD, color=ft.Colors.with_opacity(0.88, fg_color), font_family=MONO_FONT)
             )
 
         return ft.Row(
@@ -2209,7 +2326,7 @@ def main(page: ft.Page):
                                 max_lines=1,
                                 overflow=ft.TextOverflow.ELLIPSIS,
                             ),
-                            ft.Text(subtitle, color=ft.Colors.with_opacity(0.75, fg_color), size=11),
+                            ft.Text(subtitle, color=ft.Colors.with_opacity(0.75, fg_color), size=11, font_family=MONO_FONT),
                         ],
                     ),
                 ],
@@ -2221,7 +2338,7 @@ def main(page: ft.Page):
         default_sub = f"Voice Note • {size_str}" if size_str else "Voice Note"
         can_play = bool(audio_path and os.path.exists(audio_path) and hasattr(ft, "Audio"))
 
-        subtitle_ctrl = ft.Text(default_sub, color=ft.Colors.with_opacity(0.75, fg_color), size=11)
+        subtitle_ctrl = ft.Text(default_sub, color=ft.Colors.with_opacity(0.75, fg_color), size=11, font_family=MONO_FONT)
         play_btn = ft.IconButton(
             icon=ft.Icons.PLAY_ARROW_ROUNDED if can_play else ft.Icons.GRAPHIC_EQ_ROUNDED,
             icon_color=fg_color,
@@ -2278,7 +2395,7 @@ def main(page: ft.Page):
                         player = ft.Audio(
                             src=audio_path,
                             autoplay=True,
-                            on_state_changed=lambda ev: _on_state(ev.data),
+                            on_state_change=lambda ev: _on_state(ev.data),
                         )
                         card_state["player"] = player
                         active_audio_players.append(player)
@@ -2375,7 +2492,7 @@ def main(page: ft.Page):
                 tight=True,
                 controls=[
                     ft.Icon(ft.Icons.SEARCH_ROUNDED, size=12, color=ACCENT_AMBER),
-                    ft.Text("CID CASE DOSSIER", size=9.5, weight=ft.FontWeight.BOLD, color=ACCENT_AMBER),
+                    ft.Text("CID CASE DOSSIER", size=9.5, weight=ft.FontWeight.BOLD, color=ACCENT_AMBER, font_family=MONO_FONT),
                 ],
             ),
         )
@@ -2498,6 +2615,7 @@ def main(page: ft.Page):
         save_last_checkin_ts(now_epoch)
 
     def trigger_manual_random_ping(e=None):
+        close_drawer_if_open()
         if stream_control["active"]:
             return
         maybe_inject_random_checkin(force=True)
@@ -2506,6 +2624,7 @@ def main(page: ft.Page):
         page.run_task(force_scroll_bottom, True)
 
     def snooze_two_hours(e=None):
+        close_drawer_if_open()
         snooze_checkins_for(2.0)
         sync_header_state()
         show_snack("Random check-ins snoozed for 2h 💤", duration=1600)
@@ -2803,7 +2922,7 @@ def main(page: ft.Page):
             if active_lens_state["key"] == "CID Dossier":
                 active_lens_state["key"] = "Normal"
             cid_drawer_btn.icon_color = TEXT_MUTED
-            user_input.hint_text = "Message Dikshu..."
+            user_input.hint_text = "Message Dixit.AI..."
         refresh_lens_row()
         sync_header_state()
         page.update()
@@ -2940,7 +3059,7 @@ def main(page: ft.Page):
                     spacing=6,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
-                        ft.Text("Dixit", weight=ft.FontWeight.BOLD, size=17, color=TEXT_PRIMARY),
+                        ft.Text("Dixit.AI", weight=ft.FontWeight.BOLD, size=17, color=TEXT_PRIMARY),
                         cid_badge,
                     ],
                 ),
@@ -3031,7 +3150,731 @@ def main(page: ft.Page):
         tooltip="More options & attachments",
     )
     user_input = ft.TextField(
-        hint_text="Message Dikshu...",
+        hint_text="Message Dixit.AI...",
+        expand=True,
+        border=ft.InputBorder.NONE,
+        color=TEXT_PRIMARY,
+        hint_style=ft.TextStyle(color=TEXT_MUTED, size=14),
+        content_padding=ft.Padding(left=6, right=6, top=10, bottom=10),
+    )
+    mic_inline_btn = ft.IconButton(
+        icon=ft.Icons.MIC_ROUNDED,
+        icon_color=ACCENT_CYAN,
+        tooltip="Record or Attach Voice Note",
+    )
+    send_btn = ft.IconButton(
+        visible=False,
+        icon=ft.Icons.ARROW_UPWARD_ROUNDED,
+        icon_color=ft.Colors.WHITE,
+        bgcolor=ACCENT_BLUE,
+        tooltip="Send message",
+    )
+    cid_drawer_btn = ft.IconButton(
+        icon=ft.Icons.SEARCH_ROUNDED,
+        icon_color=TEXT_MUTED,
+        tooltip="Toggle CID Case Mode",
+    )
+
+    def set_inputs_enabled(enabled: bool):
+        user_input.disabled = not enabled
+        send_btn.disabled = not enabled
+        mic_inline_btn.disabled = not enabled
+        plus_btn.disabled = not enabled
+        cid_drawer_btn.disabled = not enabled
+
+    def sync_composer_controls():
+        has_text = bool((user_input.value or "").strip())
+        has_att = bool(attachments)
+        show_send = has_text or has_att
+        send_btn.visible = show_send
+        mic_inline_btn.visible = not show_send
+        vibe_row.visible = (not has_text) and (len(chat_history) <= 2)
+
+    def refresh_preview_bar():
+        preview_items_row.controls.clear()
+        if not attachments:
+            preview_bar.visible = False
+            sync_composer_controls()
+            return
+
+        img_count = sum(1 for a in attachments if a["kind"] == "image")
+        doc_count = sum(1 for a in attachments if a["kind"] == "doc")
+        aud_count = sum(1 for a in attachments if a["kind"] == "audio")
+        parts_label = []
+        if img_count:
+            parts_label.append(f"{img_count} photo{'s' if img_count > 1 else ''}")
+        if doc_count:
+            parts_label.append(f"{doc_count} doc{'s' if doc_count > 1 else ''}")
+        if aud_count:
+            parts_label.append(f"{aud_count} voice note{'s' if aud_count > 1 else ''}")
+        preview_summary_text.value = (
+            f"Selected ({len(attachments)}/{MAX_ATTACHMENTS}): " + ", ".join(parts_label)
+        )
+
+        for idx, item in enumerate(attachments):
+            def make_remove_handler(i: int):
+                def _remove(e):
+                    if 0 <= i < len(attachments):
+                        attachments.pop(i)
+                        refresh_preview_bar()
+                        page.update()
+                return _remove
+
+            if item["kind"] == "image":
+                chip = ft.Container(
+                    width=62,
+                    height=62,
+                    border_radius=12,
+                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                    content=ft.Stack(
+                        expand=True,
+                        controls=[
+                            ft.Image(src=item["path"], width=62, height=62, fit=ft.BoxFit.COVER),
+                            ft.Container(
+                                right=2,
+                                top=2,
+                                bgcolor=ft.Colors.with_opacity(0.75, ft.Colors.BLACK),
+                                border_radius=10,
+                                padding=2,
+                                content=ft.Icon(icon=ft.Icons.CLOSE_ROUNDED, size=14, color=ft.Colors.WHITE),
+                                on_click=make_remove_handler(idx),
+                            ),
+                        ],
+                    ),
+                )
+            else:
+                icon_name = ft.Icons.MIC_ROUNDED if item["kind"] == "audio" else ft.Icons.DESCRIPTION_ROUNDED
+                chip = ft.Container(
+                    padding=ft.Padding(left=8, right=6, top=6, bottom=6),
+                    border_radius=12,
+                    bgcolor=BG_SURFACE_ALT,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
+                    content=ft.Row(
+                        spacing=6,
+                        tight=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(icon=icon_name, size=18, color=ACCENT_CYAN),
+                            ft.Text(
+                                item["name"],
+                                size=12,
+                                color=TEXT_PRIMARY,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                                width=95,
+                            ),
+                            ft.Icon(icon=ft.Icons.CLOSE_ROUNDED, size=15, color=TEXT_MUTED, on_click=make_remove_handler(idx)),
+                        ],
+                    ),
+                )
+            preview_items_row.controls.append(chip)
+
+        preview_bar.visible = True
+        sync_composer_controls()
+
+    def clear_attachment(e=None):
+        attachments.clear()
+        refresh_preview_bar()
+        if e is not None:
+            page.update()
+
+    preview_bar = ft.Container(
+        visible=False,
+        padding=ft.Padding(left=12, right=8, top=6, bottom=6),
+        border_radius=14,
+        bgcolor=BG_SURFACE,
+        border=ft.Border.all(1, BORDER_SUBTLE),
+        content=ft.Column(
+            spacing=6,
+            tight=True,
+            controls=[
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        preview_summary_text,
+                        ft.IconButton(
+                            icon=ft.Icons.CLOSE_ROUNDED,
+                            icon_color=TEXT_MUTED,
+                            tooltip="Clear all attachments",
+                            on_click=clear_attachment,
+                        ),
+                    ],
+                ),
+                preview_items_row,
+            ],
+        ),
+    )
+
+    file_picker = ft.FilePicker()
+    page.services.append(file_picker)
+
+    audio_recorder = None
+    audio_recorder_cls = _resolve_audio_recorder_cls()
+    if audio_recorder_cls is not None:
+        try:
+            audio_recorder = audio_recorder_cls()
+            page.services.append(audio_recorder)
+        except Exception:
+            audio_recorder = None
+
+    def _add_picked_files(files, kind: str):
+        if not files:
+            return
+        remaining = MAX_ATTACHMENTS - len(attachments)
+        if remaining <= 0:
+            show_snack(f"Max {MAX_ATTACHMENTS} attachments allowed bhai.")
+            return
+        existing_paths = {a["path"] for a in attachments}
+        added = 0
+        for chosen in files:
+            if added >= remaining:
+                break
+            if not chosen.path or chosen.path in existing_paths:
+                continue
+            ok, guard_err = validate_attachment_guardrails(chosen.path, kind)
+            if not ok:
+                show_snack(guard_err or "File guardrail rejected.", duration=2400)
+                continue
+            attachments.append(
+                {
+                    "kind": kind,
+                    "path": chosen.path,
+                    "name": chosen.name or os.path.basename(chosen.path),
+                }
+            )
+            existing_paths.add(chosen.path)
+            added += 1
+        if added > 0:
+            refresh_preview_bar()
+            page.update()
+
+    def close_drawer_if_open():
+        if drawer_state["open"]:
+            drawer_state["open"] = False
+            attach_drawer.visible = False
+            plus_btn.icon = ft.Icons.ADD_ROUNDED
+
+    def toggle_attach_drawer(e=None):
+        drawer_state["open"] = not drawer_state["open"]
+        attach_drawer.visible = drawer_state["open"]
+        plus_btn.icon = ft.Icons.CLOSE_ROUNDED if drawer_state["open"] else ft.Icons.ADD_ROUNDED
+        page.update()
+
+    def generate_mood_scene_action(prompt_override: str | None = None):
+        close_drawer_if_open()
+        if scene_gen_state["busy"] or stream_control["active"]:
+            return
+        raw_prompt = (
+            prompt_override if prompt_override is not None else (user_input.value or "")
+        ).strip()
+        if not raw_prompt:
+            raw_prompt = "Aaj ka vibe aur mood dikhane wala scene bana de"
+        if prompt_override is None:
+            user_input.value = ""
+            sync_composer_controls()
+
+        scene_gen_state["busy"] = True
+        set_inputs_enabled(False)
+        sync_header_state("Generating mood scene...")
+        show_snack("Mood scene bana raha hoon 🎨", duration=1400)
+        page.update()
+
+        async def _worker():
+            try:
+                img_path, meta = await asyncio.to_thread(
+                    generate_mood_scene_image,
+                    raw_prompt,
+                    get_app_storage_dir(),
+                    load_api_key(),
+                    active_lens_state["key"],
+                    cid_mode_state["active"],
+                )
+                if img_path and os.path.exists(img_path):
+                    reply_ts = current_timestamp()
+                    reply_date = current_date_iso()
+                    caption = build_scene_caption_preset(raw_prompt, meta, active_lens_state["key"])
+                    chat_history.append(
+                        {
+                            "role": "model",
+                            "parts": [{"text": f"[{caption}]"}],
+                            "timestamp": reply_ts,
+                            "date": reply_date,
+                        }
+                    )
+                    reply_idx = len(chat_history) - 1
+                    save_history(sanitize_history_entries(chat_history))
+                    prune_orphaned_scene_images(keep_latest=12)
+
+                    if hero_intro_card in chat_list.controls:
+                        chat_list.controls.remove(hero_intro_card)
+
+                    add_bubble(
+                        caption,
+                        is_user=False,
+                        image_paths=[os.path.abspath(img_path)],
+                        timestamp=reply_ts,
+                        date_iso=reply_date,
+                        msg_index=reply_idx,
+                        is_cid_case=cid_mode_state["active"],
+                    )
+                    page.update()
+                    await force_scroll_bottom(True)
+                    show_snack(f"Scene posted ({meta})", duration=1800)
+                else:
+                    show_snack(meta, duration=2400)
+            finally:
+                scene_gen_state["busy"] = False
+                set_inputs_enabled(True)
+                sync_header_state()
+                page.update()
+
+        page.run_task(_worker)
+
+    async def pick_image(e):
+        close_drawer_if_open()
+        files = await file_picker.pick_files(
+            allow_multiple=True,
+            file_type=ft.FilePickerFileType.IMAGE,
+        )
+        _add_picked_files(files, "image")
+
+    async def pick_document(e):
+        close_drawer_if_open()
+        files = await file_picker.pick_files(
+            allow_multiple=True,
+            file_type=ft.FilePickerFileType.CUSTOM,
+            allowed_extensions=SUPPORTED_DOC_EXTENSIONS,
+        )
+        _add_picked_files(files, "doc")
+
+    def _stop_recording_timer():
+        ev = recording_state.get("stop_event")
+        if ev is not None:
+            ev.set()
+            recording_state["stop_event"] = None
+
+    async def _run_recording_timer(ev: threading.Event):
+        while not ev.is_set() and recording_state["active"]:
+            await asyncio.sleep(1.0)
+            if ev.is_set() or not recording_state["active"]:
+                break
+            recording_state["seconds"] += 1
+            sync_header_state()
+            try:
+                page.update()
+            except Exception:
+                break
+
+    async def toggle_voice_recording(e):
+        close_drawer_if_open()
+        if audio_recorder is None:
+            files = await file_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.AUDIO,
+            )
+            _add_picked_files(files, "audio")
+            return
+
+        try:
+            if not recording_state["active"]:
+                stop_any_active_audio(reset_position=True)
+                rec_path = new_voice_note_path()
+                await audio_recorder.start_recording(output_path=rec_path)
+                stop_ev = threading.Event()
+                recording_state["active"] = True
+                recording_state["path"] = rec_path
+                recording_state["seconds"] = 0
+                recording_state["stop_event"] = stop_ev
+                mic_inline_btn.icon = ft.Icons.STOP_CIRCLE_ROUNDED
+                mic_inline_btn.icon_color = ACCENT_RED
+                sync_header_state("Recording 00:00...")
+                page.run_task(_run_recording_timer, stop_ev)
+                page.update()
+            else:
+                _stop_recording_timer()
+                saved_path = await audio_recorder.stop_recording()
+                target_path = saved_path or recording_state.get("path")
+                rec_secs = recording_state["seconds"]
+                recording_state["active"] = False
+                recording_state["path"] = None
+                recording_state["seconds"] = 0
+                mic_inline_btn.icon = ft.Icons.MIC_ROUNDED
+                mic_inline_btn.icon_color = ACCENT_CYAN
+                sync_header_state()
+                ok, _ = validate_attachment_guardrails(target_path or "", "audio")
+                if target_path and ok and len(attachments) < MAX_ATTACHMENTS:
+                    base_name = os.path.basename(target_path)
+                    label = f"{base_name} ({rec_secs}s)" if rec_secs > 0 else base_name
+                    attachments.append({"kind": "audio", "path": target_path, "name": label})
+                    refresh_preview_bar()
+                else:
+                    show_snack("Mic recording empty thi—audio file pick kar le bhai.")
+                    files = await file_picker.pick_files(
+                        allow_multiple=False,
+                        file_type=ft.FilePickerFileType.AUDIO,
+                    )
+                    _add_picked_files(files, "audio")
+                page.update()
+        except Exception:
+            _stop_recording_timer()
+            recording_state["active"] = False
+            recording_state["path"] = None
+            recording_state["seconds"] = 0
+            mic_inline_btn.icon = ft.Icons.MIC_ROUNDED
+            mic_inline_btn.icon_color = ACCENT_CYAN
+            sync_header_state()
+            files = await file_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.AUDIO,
+            )
+            _add_picked_files(files, "audio")
+
+    def _prepare_user_parts(
+        user_text: str,
+        batch_attachments: list[dict],
+        lens_key: str = "Normal",
+    ) -> tuple[list[dict] | None, str | None]:
+        user_parts: list[dict] = []
+        img_items = [a for a in batch_attachments if a["kind"] == "image" and a.get("path")]
+        doc_items = [a for a in batch_attachments if a["kind"] == "doc" and a.get("path")]
+        aud_items = [a for a in batch_attachments if a["kind"] == "audio" and a.get("path")]
+        vid_items = [a for a in batch_attachments if a["kind"] == "video" and a.get("path")]
+
+        for vid in vid_items:
+            try:
+                mime_type, b64_data = encode_video_file(vid["path"])
+                user_parts.append({"inline_data": {"mime_type": mime_type, "data": b64_data}})
+            except Exception as ex:
+                return None, f"`{vid.get('name', 'Video')}` read nahi ho payi bhai! ({ex})"
+
+        for img in img_items:
+            try:
+                mime_type, b64_data = encode_image_file(img["path"])
+                user_parts.append({"inline_data": {"mime_type": mime_type, "data": b64_data}})
+            except Exception as ex:
+                return None, f"`{img.get('name', 'Photo')}` read nahi ho payi bhai! ({ex})"
+
+        for doc in doc_items:
+            doc_parts, doc_err = build_document_gemini_parts(doc["path"])
+            if doc_err or not doc_parts:
+                return None, doc_err or f"`{doc.get('name', 'Document')}` read nahi ho paya bhai!"
+            user_parts.extend(doc_parts)
+
+        for aud in aud_items:
+            try:
+                mime_type, b64_data = encode_audio_file(aud["path"])
+                user_parts.append({"inline_data": {"mime_type": mime_type, "data": b64_data}})
+            except Exception as ex:
+                return None, f"`{aud.get('name', 'Voice Note')}` read nahi ho payi bhai! ({ex})"
+
+        if img_items and doc_items:
+            default_prompt = (
+                f"In {len(img_items)} photos aur {len(doc_items)} documents ko check kar, main baatein bata, aur apna honest reaction de!"
+            )
+        elif aud_items:
+            default_prompt = "Is voice note ko sun kar bhai jaise Hinglish mein jawab de!"
+        elif len(img_items) > 1:
+            default_prompt = f"In {len(img_items)} photos ko judge kar aur apna honest reaction de!"
+        elif len(img_items) == 1:
+            default_prompt = "Is photo ko judge kar aur apna honest reaction de!"
+        elif vid_items:
+            default_prompt = "Is video ko dekh kar bhai jaise Hinglish mein judge kar aur reaction de!"
+        elif len(doc_items) > 1:
+            names_preview = ", ".join(d.get("name", "file") for d in doc_items[:5])
+            default_prompt = (
+                f"In {len(doc_items)} documents ({names_preview}) ko check kar, main baatein bata, aur apna reaction de!"
+            )
+        elif len(doc_items) == 1:
+            d_name = doc_items[0].get("name", "file")
+            default_prompt = f"Is document ({d_name}) ko check kar, main baatein bata, aur apna reaction de!"
+        else:
+            default_prompt = ""
+
+        raw_prompt = user_text or default_prompt
+        prompt_text = apply_reply_lens(lens_key, raw_prompt) if raw_prompt else ""
+        if prompt_text:
+            user_parts.append({"text": prompt_text})
+
+        return user_parts, None
+
+    def _stream_sse_request(
+        url: str,
+        headers: dict,
+        payload: dict,
+        timeout: int,
+        on_chunk,
+        cancel_event: threading.Event,
+    ) -> tuple[bool, str, str | None]:
+        def _open_stream(sess: requests.Session):
+            return sess.post(url, headers=headers, json=payload, timeout=timeout, stream=True)
+
+        sess = get_session()
+        try:
+            res = _open_stream(sess)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, OSError):
+            res = _open_stream(reset_session())
+
+        with res:
+            if res.status_code in (429, 503):
+                return False, f"{res.status_code}", None
+            if not res.ok:
+                return False, f"{res.status_code}: {res.text[:180]}", None
+
+            res.encoding = "utf-8"
+            accumulated = ""
+            last_finish_reason: str | None = None
+            for raw_line in res.iter_lines(decode_unicode=True):
+                if cancel_event.is_set():
+                    break
+                if not raw_line:
+                    continue
+                line = raw_line.strip()
+                if not line.startswith("data:"):
+                    continue
+                json_str = line[5:].strip()
+                if not json_str or json_str == "[DONE]":
+                    continue
+                try:
+                    chunk_obj = json.loads(json_str)
+                    candidates = chunk_obj.get("candidates") or []
+                    if not candidates:
+                        continue
+                    cand0 = candidates[0]
+                    if cand0.get("finishReason"):
+                        last_finish_reason = str(cand0.get("finishReason"))
+                    parts = cand0.get("content", {}).get("parts", [])
+                    for p in parts:
+                        piece = p.get("text")
+                        if piece:
+                            accumulated += repair_mojibake(piece)
+                            on_chunk(accumulated)
+                except Exception:
+                    continue
+
+            final_txt = repair_mojibake(accumulated).strip()
+            if not final_txt:
+                return False, "Empty SSE stream", last_finish_reason
+            return True, final_txt, last_finish_reason
+
+    def retry_last_turn(e=None):
+        if not last_request_cache:
+            return
+        if (
+            chat_history
+            and chat_history[-1].get("role") == "model"
+            and any("network hang ho gaya" in str(p.get("text", "")) for p in chat_history[-1].get("parts", []))
+        ):
+            chat_history.pop()
+            save_history(sanitize_history_entries(chat_history))
+        if chat_list.controls:
+            chat_list.controls.pop()
+
+        user_is_scrolled_up["flag"] = False
+        scroll_down_btn.visible = False
+        followup_row.visible = False
+        cancel_ev = threading.Event()
+        stream_control["cancel_event"] = cancel_ev
+        stream_control["active"] = True
+        set_inputs_enabled(False)
+        stop_event, update_streaming_text, finish_with_text = create_typing_wave_bubble(cancel_ev)
+        page.update()
+
+        page.run_task(
+            handle_fetch_reply,
+            last_request_cache["text"],
+            last_request_cache["attachments"],
+            last_request_cache["user_ts"],
+            last_request_cache["user_date"],
+            last_request_cache["use_cid"],
+            last_request_cache.get("lens_key", "Normal"),
+            None,
+            stop_event,
+            update_streaming_text,
+            finish_with_text,
+            cancel_ev,
+            True,
+        )
+
+    async def handle_fetch_reply(
+        user_text: str,
+        batch_attachments: list[dict],
+        user_ts: str,
+        user_date: str,
+        use_cid: bool,
+        lens_key: str,
+        user_msg_idx: int | None,
+        stop_event: threading.Event,
+        update_streaming_text,
+        finish_with_text,
+        cancel_ev: threading.Event,
+        is_retry: bool = False,
+    ):
+        prep_start = time.perf_counter()
+        has_heavy_media = bool(batch_attachments)
+        loop = asyncio.get_running_loop()
+
+        if not is_retry:
+            user_parts, prep_err = await asyncio.to_thread(
+                _prepare_user_parts, user_text, batch_attachments, lens_key
+            )
+            if prep_err or not user_parts:
+                finish_with_text(prep_err or "Attachment read nahi ho paya bhai!", is_error=True)
+                stop_event.set()
+                stream_control["active"] = False
+                stream_control["cancel_event"] = None
+                set_inputs_enabled(True)
+                page.update()
+                return
+
+            saved_display_parts = [
+                {"text": user_text} if ("text" in p and user_text) else p
+                for p in user_parts
+            ]
+            chat_history.append(
+                {
+                    "role": "user",
+                    "parts": saved_display_parts,
+                    "timestamp": user_ts,
+                    "date": user_date,
+                }
+            )
+            user_msg_idx = len(chat_history) - 1
+            save_history(sanitize_history_entries(chat_history))
+
+        active_key = load_api_key()
+        if not active_key:
+            if user_text and not batch_attachments:
+                queue_message_draft(user_text, lens_key)
+            finish_with_text(
+                "GEMINI_API_KEY set nahi hai bhai! Draft queue mein save kar diya hai—key set karke 'Send Next' daba de.",
+                is_error=True,
+            )
+            stop_event.set()
+            stream_control["active"] = False
+            stream_control["cancel_event"] = None
+            set_inputs_enabled(True)
+            page.update()
+            return
+
+        request_headers = {
+            "Content-Type": "application/json",
+            "X-goog-api-key": active_key,
+        }
+
+        budgeted_contents = build_smart_context(chat_history, current_query=user_text)
+        if budgeted_contents and user_text and lens_key != "Normal":
+            last_msg = dict(budgeted_contents[-1])
+            lensed_prompt = apply_reply_lens(lens_key, user_text)
+            last_msg["parts"] = [
+                {"text": lensed_prompt} if "text" in p else p
+                for p in last_msg.get("parts", [])
+            ]
+            budgeted_contents[-1] = last_msg
+
+        lens_cfg = get_lens_generation_config(lens_key, use_cid=use_cid)
+        payload = {
+            "system_instruction": {
+                "parts": [
+                    {
+                        "text": get_dynamic_system_prompt(
+                            memories,
+                            cid_mode=use_cid,
+                            query_hint=user_text,
+                            archived_memories=archived_recall,
+                        )
+                    }
+                ]
+            },
+            "contents": budgeted_contents,
+            "generationConfig": {
+                "maxOutputTokens": lens_cfg["maxOutputTokens"],
+                "temperature": lens_cfg["temperature"],
+            },
+        }
+
+        req_timeout = 38 if has_heavy_media else 22
+        prep_elapsed = time.perf_counter() - prep_start
+
+        last_err = None
+        success = False
+
+        def push_chunk_to_ui(text_so_far: str):
+            def _apply():
+                update_streaming_text(text_so_far, is_cid=use_cid)
+                try:
+                    page.update()
+                except Exception:
+                    pass
+
+            loop.call_soon_threadsafe(_apply)
+
+        for model in MODELS:
+            if cancel_ev.is_set():
+                break
+            telemetry_hud.start(model)
+            try:
+                page.update()
+            except Exception:
+                pass
+            lens_row = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO, controls=[])
+    followup_row = ft.Row(visible=False, spacing=6, scroll=ft.ScrollMode.AUTO, controls=[])
+
+    def refresh_followup_row(reply_text: str, lens_key: str):
+        chips = build_followup_suggestions(reply_text, lens_key=lens_key)
+        if not chips or stream_control["active"]:
+            followup_row.visible = False
+            return
+        followup_row.controls = [
+            ft.Container(
+                padding=ft.Padding(left=11, right=11, top=5, bottom=5),
+                border_radius=14,
+                bgcolor=BG_SURFACE,
+                border=ft.Border.all(1, ft.Colors.with_opacity(0.35, ACCENT_CYAN)),
+                on_click=lambda e, prompt=f_prompt: dispatch_send(prompt),
+                content=ft.Text(f"↳ {f_label}", size=11, color=ACCENT_CYAN, weight=ft.FontWeight.W_500),
+            )
+            for f_label, f_prompt in chips
+        ]
+        followup_row.visible = True
+
+    def select_reply_lens(lens_key: str):
+        active_lens_state["key"] = lens_key
+        cid_mode_state["active"] = lens_key == "CID Dossier"
+        refresh_lens_row()
+        sync_header_state()
+        page.update()
+
+    def refresh_lens_row():
+        lens_row.controls.clear()
+        for key, short_label, _ in REPLY_LENSES:
+            is_selected = active_lens_state["key"] == key
+            lens_row.controls.append(
+                ft.Container(
+                    padding=ft.Padding(left=11, right=11, top=5, bottom=5),
+                    border_radius=14,
+                    bgcolor=ft.Colors.with_opacity(0.18, ACCENT_CYAN) if is_selected else BG_SURFACE,
+                    border=ft.Border.all(1, ACCENT_CYAN if is_selected else BORDER_SUBTLE),
+                    on_click=lambda e, k=key: select_reply_lens(k),
+                    content=ft.Text(
+                        short_label,
+                        size=11,
+                        weight=ft.FontWeight.W_600 if is_selected else ft.FontWeight.NORMAL,
+                        color=ACCENT_CYAN if is_selected else TEXT_MUTED,
+                    ),
+                )
+            )
+
+    preview_items_row = ft.Row(spacing=8, scroll=ft.ScrollMode.AUTO, expand=True)
+    preview_summary_text = ft.Text("", size=12, weight=ft.FontWeight.W_500, color=TEXT_PRIMARY)
+    vibe_row = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO, controls=[])
+
+    plus_btn = ft.IconButton(
+        icon=ft.Icons.ADD_ROUNDED,
+        icon_color=TEXT_MUTED,
+        tooltip="More options & attachments",
+    )
+    user_input = ft.TextField(
+        hint_text="Message Dixit.AI...",
         expand=True,
         border=ft.InputBorder.NONE,
         color=TEXT_PRIMARY,
@@ -3938,8 +4781,6 @@ def main(page: ft.Page):
     starter_items = [
         *get_contextual_starters(),
         ("Live Call", start_live_conversation),
-        ("Random Ping", trigger_manual_random_ping),
-        ("Snooze 2h", snooze_two_hours),
     ]
     vibe_row.controls = [
         ft.Container(
@@ -3953,9 +4794,7 @@ def main(page: ft.Page):
                 else (lambda e, prompt=v_prompt: dispatch_send(prompt))
             ),
             content=ft.Text(
-                f"📞 {v_label}"
-                if v_label == "Live Call"
-                else (f"🎲 {v_label}" if v_label == "Random Ping" else (f"💤 {v_label}" if v_label == "Snooze 2h" else v_label)),
+                f"📞 {v_label}" if v_label == "Live Call" else v_label,
                 size=11.5,
                 color=ACCENT_CYAN if callable(v_prompt) else TEXT_PRIMARY,
                 weight=ft.FontWeight.W_600 if callable(v_prompt) else ft.FontWeight.NORMAL,
@@ -4000,7 +4839,7 @@ def main(page: ft.Page):
         "stop_event": None,
     }
 
-    sight_status_text = ft.Text("Eyes idle", size=11.5, weight=ft.FontWeight.W_600, color=TEXT_MUTED)
+    sight_status_text = ft.Text("Eyes idle", size=11.5, weight=ft.FontWeight.W_600, color=TEXT_MUTED, font_family=MONO_FONT)
     sight_caption_text = ft.Text(
         "Tap Live Sight so Dixit can see & narrate in Hinglish, or tap Talk to ask for ideas.",
         size=12.5,
@@ -4371,7 +5210,7 @@ def main(page: ft.Page):
     camera_overlay = ft.Container(
         visible=False,
         expand=True,
-        bgcolor="#000000",
+        bgcolor=BG_CANVAS,
         padding=12,
         content=ft.Column(
             expand=True,
@@ -4463,6 +5302,18 @@ def main(page: ft.Page):
                     ft.Icons.SEARCH_ROUNDED,
                     "CID Mode",
                     toggle_cid_mode,
+                    tint=ACCENT_AMBER,
+                ),
+                _drawer_tile(
+                    ft.Icons.CASINO_ROUNDED,
+                    "Random Ping",
+                    trigger_manual_random_ping,
+                    tint=ACCENT_CYAN,
+                ),
+                _drawer_tile(
+                    ft.Icons.SNOOZE_ROUNDED,
+                    "Snooze 2h",
+                    snooze_two_hours,
                     tint=ACCENT_AMBER,
                 ),
             ],

@@ -594,6 +594,26 @@ def cleanup_voice_recordings(
     return removed
 
 
+def save_live_call_digest(summary: str, turns: int) -> None:
+    _atomic_write_json(
+        _storage_file("dixit_live_call_last.json"),
+        {"summary": str(summary), "turns": int(turns), "updated_at": datetime.now().isoformat()},
+    )
+
+
+def load_live_call_digest() -> dict:
+    path = _storage_file("dixit_live_call_last.json")
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
 def summarize_memory_tags(memories: list[str], default_tag: str = "general") -> dict[str, int]:
     counts: dict[str, int] = {}
     for raw in memories or []:

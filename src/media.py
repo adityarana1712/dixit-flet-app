@@ -473,3 +473,13 @@ async def synthesize_hinglish_mp3(
             pass
         return ""
     return out_path if (os.path.exists(out_path) and os.path.getsize(out_path) > 0) else ""
+
+
+def build_call_health_summary(
+    turns_completed: int,
+    retained_recordings: int,
+    retention_limit: int = 7,
+    last_tts_ok: bool | None = None,
+) -> str:
+    tts_label = "TTS OK" if last_tts_ok is True else ("TTS fallback" if last_tts_ok is False else "TTS idle")
+    return f"Turns {turns_completed} • Slot {min(retained_recordings, retention_limit)}/{retention_limit} • {tts_label}"
